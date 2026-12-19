@@ -551,6 +551,7 @@ const candidateDists = [
   path.resolve(process.cwd(), 'dist'),
 ];
 const clientDist = candidateDists.find((p) => fs.existsSync(path.join(p, 'index.html'))) ?? candidateDists[2];
+app.use('/DLIX', express.static(clientDist));
 app.use(express.static(clientDist));
 app.get('*', (req, res, next) => {
   if (req.path.startsWith('/api/')) return next();
