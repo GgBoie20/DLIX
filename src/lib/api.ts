@@ -1,0 +1,256 @@
+import type {
+  CountryItem,
+  HomeFeedResponse,
+  LiveChannelPlayData,
+  MovieSubject,
+  MusicBrowseItem,
+  MusicHomeSection,
+  MusicLyrics,
+  MusicPlaylist,
+  MusicSource,
+  OttPlatform,
+  PlayInfo,
+  ProviderId,
+  RankingCategory,
+  UnifiedChannel,
+} from '@shared/types';
+import { TtlLruCache } from './clientCache';
+
+const clientCache = new TtlLruCache<unknown>(250);
+
+async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+    throw new Error((body as { error?: string }).error || `Request failed (${res.status})`);
+  }
+  return (await res.json()) as T;
+}
+
+export function clearClientApiCache(): void {
+  clientCache.clear();
+}
+
+export async function fetchHomeFeed(
+  provider: ProviderId,
+  categoryId: number,
+  region: string,
+  signal?: AbortSignal,
+  force = false,
+): Promise<HomeFeedResponse> {
+  const key = `home:${provider}:${categoryId}:${region}`;
+  if (!force) {
+    const hit = clientCache.get(key) as HomeFeedResponse | undefined;
+    if (hit) return hit;
+  }
+  const data = await apiFetch<HomeFeedResponse>(
+    `/api/home?provider=${encodeURIComponent(provider)}&categoryId=${categoryId}&region=${encodeURIComponent(region)}`,
+    { signal },
+  );
+  if (data.sections.length || data.items.length) {
+    clientCache.set(key, data, 5 * 60 * 1000);
+  }
+  return data;
+}
+
+export async function fetchCatalogPage(params: {
+  provider: ProviderId;
+  deepLink?: string;
+  rankingListId?: string;
+  categoryType?: string;
+  page?: number;
+  region?: string;
+}): Promise<{ items: MovieSubject[]; categories: RankingCategory[] }> {
+  const qs = new URLSearchParams({
+    provider: params.provider,
+    deepLink: params.deepLink ?? '',
+    rankingListId: params.rankingListId ?? '',
+    page: String(params.page ?? 1),
+    region: params.region ?? 'IN',
+  });
+  if (params.categoryType) qs.set('categoryType', params.categoryType);
+  return apiFetch(`/api/catalog?${qs.toString()}`);
+}
+
+export async function fetchOttPlatforms(provider: ProviderId): Promise<OttPlatform[]> {
+  const key = `ottPlatforms:${provider}`;
+  const hit = clientCache.get(key) as OttPlatform[] | undefined;
+  if (hit) return hit;
+  const list = await apiFetch<OttPlatform[]>(`/api/ott/platforms?provider=${encodeURIComponent(provider)}`);
+  clientCache.set(key, list, 30 * 60 * 1000);
+  return list;
+}
+
+export interface OttHubResponse {
+  platform: OttPlatform;
+  topMovies: MovieSubject[];
+  topShows: MovieSubject[];
+  recentMovies: MovieSubject[];
+  popularShows: MovieSubject[];
+  action: MovieSubject[];
+  comedy: MovieSubject[];
+  drama: MovieSubject[];
+  thriller: MovieSubject[];
+}
+
+export async function fetchOttHub(platformId: string, provider: ProviderId, signal?: AbortSignal): Promise<OttHubResponse> {
+  const key = `ottHub:${provider}:${platformId}`;
+  const hit = clientCache.get(key) as OttHubResponse | undefined;
+  if (hit) return hit;
+  const data = await apiFetch<OttHubResponse>(
+    `/api/ott/hub/${encodeURIComponent(platformId)}?provider=${encodeURIComponent(provider)}`,
+    { signal },
+  );
+  clientCache.set(key, data, 10 * 60 * 1000);
+  return data;
+}
+
+export async function searchContent(
+  query: string,
+  provider: ProviderId,
+  region: string,
+  page = 1,
+  ottId?: string,
+  signal?: AbortSignal,
+): Promise<MovieSubject[]> {
+  const qs = new URLSearchParams({
+    q: query,
+    provider,
+    region,
+    page: String(page),
+  });
+  if (ottId) qs.set('ottId', ottId);
+  const res = await apiFetch<{ items: MovieSubject[] }>(`/api/search?${qs.toString()}`, { signal });
+  return res.items;
+}
+
+export async function fetchSearchSuggestions(
+  query: string,
+  provider: ProviderId,
+  region: string,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  const qs = new URLSearchParams({ q: query, provider, region });
+  const res = await apiFetch<{ suggestions: string[] }>(`/api/search/suggestions?${qs.toString()}`, { signal });
+  return res.suggestions;
+}
+
+export async function fetchTitleDetail(
+  subjectId: string,
+  provider: ProviderId,
+  region: string,
+  titleHint?: string,
+  signal?: AbortSignal,
+): Promise<{ detail: MovieSubject | null; recommendations: MovieSubject[] }> {
+  const key = `detail:${subjectId}:${provider}:${region}`;
+  const hit = clientCache.get(key) as { detail: MovieSubject | null; recommendations: MovieSubject[] } | undefined;
+  if (hit) return hit;
+  const qs = new URLSearchParams({ provider, region });
+  if (titleHint) qs.set('title', titleHint);
+  const data = await apiFetch<{ detail: MovieSubject | null; recommendations: MovieSubject[] }>(
+    `/api/detail/${encodeURIComponent(subjectId)}?${qs.toString()}`,
+    { signal },
+  );
+  if (data.detail) clientCache.set(key, data, 10 * 60 * 1000);
+  return data;
+}
+
+export async function fetchPlayInfo(params: {
+  subjectId: string;
+  provider: ProviderId;
+  region: string;
+  season?: number;
+  episode?: number;
+  resourceId?: string;
+  titleHint?: string;
+  signal?: AbortSignal;
+}): Promise<PlayInfo> {
+  const qs = new URLSearchParams({
+    provider: params.provider,
+    region: params.region,
+    season: String(params.season ?? 1),
+    episode: String(params.episode ?? 1),
+  });
+  if (params.resourceId) qs.set('resourceId', params.resourceId);
+  if (params.titleHint) qs.set('title', params.titleHint);
+
+  return apiFetch<PlayInfo>(`/api/play/${encodeURIComponent(params.subjectId)}?${qs.toString()}`, {
+    signal: params.signal,
+  });
+}
+
+// ==================== LIVE TV ====================
+export async function fetchLiveCountries(): Promise<CountryItem[]> {
+  const hit = clientCache.get('live:countries') as CountryItem[] | undefined;
+  if (hit) return hit;
+  const res = await apiFetch<{ countries: CountryItem[] }>('/api/livetv/countries');
+  clientCache.set('live:countries', res.countries, 60 * 60 * 1000);
+  return res.countries;
+}
+
+export async function fetchLiveChannels(country: string, force = false, signal?: AbortSignal): Promise<UnifiedChannel[]> {
+  const key = `live:ch:${country}`;
+  if (!force) {
+    const hit = clientCache.get(key) as UnifiedChannel[] | undefined;
+    if (hit) return hit;
+  }
+  const res = await apiFetch<{ channels: UnifiedChannel[] }>(
+    `/api/livetv/channels?country=${encodeURIComponent(country)}&force=${force ? '1' : '0'}`,
+    { signal },
+  );
+  if (res.channels.length) clientCache.set(key, res.channels, 30 * 60 * 1000);
+  return res.channels;
+}
+
+export async function resolveLiveChannel(channel: UnifiedChannel): Promise<LiveChannelPlayData> {
+  return apiFetch<LiveChannelPlayData>('/api/livetv/resolve', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(channel),
+  });
+}
+
+// ==================== MUSIC ====================
+export async function fetchMusicHome(source: MusicSource, signal?: AbortSignal): Promise<MusicHomeSection[]> {
+  const key = `music:home:${source}`;
+  const hit = clientCache.get(key) as MusicHomeSection[] | undefined;
+  if (hit) return hit;
+  const res = await apiFetch<{ sections: MusicHomeSection[] }>(
+    `/api/music/home?source=${encodeURIComponent(source)}`,
+    { signal },
+  );
+  if (res.sections.length) clientCache.set(key, res.sections, 10 * 60 * 1000);
+  return res.sections;
+}
+
+export async function searchMusicApi(source: MusicSource, query: string, signal?: AbortSignal): Promise<MusicBrowseItem[]> {
+  const res = await apiFetch<{ items: MusicBrowseItem[] }>(
+    `/api/music/search?source=${encodeURIComponent(source)}&q=${encodeURIComponent(query)}`,
+    { signal },
+  );
+  return res.items;
+}
+
+export async function fetchMusicPlaylist(source: MusicSource, id: string, isAlbum = false): Promise<MusicPlaylist | null> {
+  const res = await apiFetch<{ playlist: MusicPlaylist | null }>(
+    `/api/music/playlist?source=${encodeURIComponent(source)}&id=${encodeURIComponent(id)}&isAlbum=${isAlbum ? '1' : '0'}`,
+  );
+  return res.playlist;
+}
+
+export async function resolveMusicStream(source: MusicSource, id: string): Promise<string | null> {
+  const res = await apiFetch<{ streamUrl: string | null }>(
+    `/api/music/stream?source=${encodeURIComponent(source)}&id=${encodeURIComponent(id)}`,
+  );
+  return res.streamUrl;
+}
+
+export async function fetchLyrics(title: string, artist: string, durationSec: number): Promise<MusicLyrics | null> {
+  const qs = new URLSearchParams({
+    title,
+    artist,
+    duration: String(Math.round(durationSec)),
+  });
+  const res = await apiFetch<{ lyrics: MusicLyrics | null }>(`/api/music/lyrics?${qs.toString()}`);
+  return res.lyrics;
+}
