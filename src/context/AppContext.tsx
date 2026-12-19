@@ -144,32 +144,12 @@ interface AppContextValue {
 
 const AppContext = createContext<AppContextValue | null>(null);
 
-const SETTINGS_STORAGE_KEY = 'anyfilm_web_settings_v2';
+const SETTINGS_STORAGE_KEY = 'dlix_web_settings_v1';
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [settings, setSettings] = useState<AppSettings>(() => {
-    const v2 = readStorage<Partial<AppSettings> | null>(SETTINGS_STORAGE_KEY, null);
-    if (v2) {
-      const migrated = localStorage.getItem('dlix_theme_migrated_v1');
-      if (!migrated) {
-        localStorage.setItem('dlix_theme_migrated_v1', '1');
-        return { ...DEFAULT_SETTINGS, ...v2, accentTheme: 'dlix' };
-      }
-      return { ...DEFAULT_SETTINGS, ...v2 };
-    }
-    const v1 = readStorage<Partial<AppSettings>>('anyfilm_web_settings_v1', {});
-    return {
-      ...DEFAULT_SETTINGS,
-      regionIso: v1.regionIso ?? DEFAULT_SETTINGS.regionIso,
-      regionCountry: v1.regionCountry ?? DEFAULT_SETTINGS.regionCountry,
-      skipIntroEnabled: v1.skipIntroEnabled ?? DEFAULT_SETTINGS.skipIntroEnabled,
-      autoNextEpisode: v1.autoNextEpisode ?? DEFAULT_SETTINGS.autoNextEpisode,
-      accentTheme: v1.accentTheme ?? DEFAULT_SETTINGS.accentTheme,
-      musicSource: v1.musicSource ?? DEFAULT_SETTINGS.musicSource,
-      subtitleOffsetSec: v1.subtitleOffsetSec ?? DEFAULT_SETTINGS.subtitleOffsetSec,
-      subtitleFontSize: v1.subtitleFontSize ?? DEFAULT_SETTINGS.subtitleFontSize,
-      categoryIds: v1.categoryIds ?? DEFAULT_SETTINGS.categoryIds,
-    };
+    const saved = readStorage<Partial<AppSettings> | null>(SETTINGS_STORAGE_KEY, null);
+    return saved ? { ...DEFAULT_SETTINGS, ...saved } : DEFAULT_SETTINGS;
   });
 
   const [activeTab, setActiveTab] = useState<MainTab>(() =>
@@ -189,13 +169,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const resolveAbortRef = useRef<AbortController | null>(null);
 
   const [watchlist, setWatchlist] = useState<MovieSubject[]>(() =>
-    readStorage<MovieSubject[]>('anyfilm_web_watchlist_v1', []),
+    readStorage<MovieSubject[]>('dlix_web_watchlist_v1', []),
   );
   const [history, setHistory] = useState<WatchHistoryItem[]>(() =>
-    readStorage<WatchHistoryItem[]>('anyfilm_web_history_v1', []),
+    readStorage<WatchHistoryItem[]>('dlix_web_history_v1', []),
   );
   const [favoriteChannelIds, setFavoriteChannelIds] = useState<string[]>(() =>
-    readStorage<string[]>('anyfilm_web_fav_channels_v1', []),
+    readStorage<string[]>('dlix_web_fav_channels_v1', []),
   );
   const lastHistoryWriteRef = useRef<number>(0);
 
@@ -206,11 +186,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [settings]);
 
   useEffect(() => {
-    localStorage.setItem('anyfilm_web_watchlist_v1', JSON.stringify(watchlist));
+    localStorage.setItem('dlix_web_watchlist_v1', JSON.stringify(watchlist));
   }, [watchlist]);
 
   useEffect(() => {
-    localStorage.setItem('anyfilm_web_fav_channels_v1', JSON.stringify(favoriteChannelIds));
+    localStorage.setItem('dlix_web_fav_channels_v1', JSON.stringify(favoriteChannelIds));
   }, [favoriteChannelIds]);
 
   // Global Cmd+K / '/' shortcut
@@ -270,7 +250,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setHistory((prev) => {
       const filtered = prev.filter((x) => x.subjectId !== item.subjectId);
       const next = [{ ...item, updatedAt: now }, ...filtered].slice(0, 60);
-      localStorage.setItem('anyfilm_web_history_v1', JSON.stringify(next));
+      localStorage.setItem('dlix_web_history_v1', JSON.stringify(next));
       return next;
     });
   }, []);
@@ -278,14 +258,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const removeHistoryItem = useCallback((subjectId: string) => {
     setHistory((prev) => {
       const next = prev.filter((x) => x.subjectId !== subjectId);
-      localStorage.setItem('anyfilm_web_history_v1', JSON.stringify(next));
+      localStorage.setItem('dlix_web_history_v1', JSON.stringify(next));
       return next;
     });
   }, []);
 
   const clearHistory = useCallback(() => {
     setHistory([]);
-    localStorage.removeItem('anyfilm_web_history_v1');
+    localStorage.removeItem('dlix_web_history_v1');
   }, []);
 
   const isInWatchlist = useCallback(
@@ -394,11 +374,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [musicDurationSec, setMusicDurationSec] = useState(0);
   const [musicFullPlayerOpen, setMusicFullPlayerOpen] = useState(false);
   const [likedTracks, setLikedTracks] = useState<MusicTrack[]>(() =>
-    readStorage<MusicTrack[]>('anyfilm_web_liked_music_v1', []),
+    readStorage<MusicTrack[]>('dlix_web_liked_music_v1', []),
   );
 
   useEffect(() => {
-    localStorage.setItem('anyfilm_web_liked_music_v1', JSON.stringify(likedTracks));
+    localStorage.setItem('dlix_web_liked_music_v1', JSON.stringify(likedTracks));
   }, [likedTracks]);
 
   const playMusicTrack = useCallback(

@@ -277,7 +277,7 @@ async function getKaraMoeHome(): Promise<MusicHomeSection[]> {
     queries.map(async ([title, qs]): Promise<MusicHomeSection | null> => {
       const { ok, data } = await fetchJson<{ content?: Array<Record<string, unknown>> }>(
         `https://kara.moe/api/karas/search?${qs}&size=20`,
-        { timeoutMs: 10000, headers: { 'User-Agent': 'AnyFilmWeb/1.0' } },
+        { timeoutMs: 10000, headers: { 'User-Agent': 'DLIXWeb/1.0' } },
       );
       if (!ok || !data?.content) return null;
       const items: MusicBrowseItem[] = data.content
@@ -722,7 +722,7 @@ export async function searchMusic(source: MusicSource, query: string): Promise<M
   if (source === 'karamoe') {
     const { ok, data } = await fetchJson<{ content?: Array<Record<string, unknown>> }>(
       `https://kara.moe/api/karas/search?filter=${encodeURIComponent(q)}&size=30`,
-      { timeoutMs: 10000, headers: { 'User-Agent': 'AnyFilmWeb/1.0' } },
+      { timeoutMs: 10000, headers: { 'User-Agent': 'DLIXWeb/1.0' } },
     );
     if (!ok || !data?.content) return [];
     return data.content
@@ -875,7 +875,7 @@ export async function fetchMusicLyrics(title: string, artist: string, durationSe
       getUrl.searchParams.set('duration', String(Math.round(durationSec)));
       const exactRes = await fetchJson<{ syncedLyrics?: string; plainLyrics?: string }>(getUrl.toString(), {
         timeoutMs: 6000,
-        headers: { 'User-Agent': 'AnyFilmWeb/1.0' },
+        headers: { 'User-Agent': 'DLIXWeb/1.0' },
       });
       if (exactRes.ok && exactRes.data && (exactRes.data.syncedLyrics || exactRes.data.plainLyrics)) {
         const syncedLines = exactRes.data.syncedLyrics ? parseLrcText(exactRes.data.syncedLyrics) : [];
@@ -893,7 +893,7 @@ export async function fetchMusicLyrics(title: string, artist: string, durationSe
     if (cleanArtist) searchUrl.searchParams.set('artist_name', cleanArtist);
     const searchRes = await fetchJson<Array<{ syncedLyrics?: string; plainLyrics?: string }>>(searchUrl.toString(), {
       timeoutMs: 7000,
-      headers: { 'User-Agent': 'AnyFilmWeb/1.0' },
+      headers: { 'User-Agent': 'DLIXWeb/1.0' },
     });
     if (!searchRes.ok || !Array.isArray(searchRes.data) || !searchRes.data.length) return null;
 

@@ -1,11 +1,11 @@
-# AnyFilm Web
+# DLIX
 
 <p align="center">
-  <img src="public/assets/logo.png" alt="AnyFilm Logo" width="96" height="96" />
+  <img src="public/assets/dlix-logo.svg" alt="DLIX Logo" width="96" height="96" />
 </p>
 
 <p align="center">
-  <strong>Modern Glassmorphic Web Streaming Hub for Movies, Series, Anime, Live TV, Sports & Music</strong>
+  <strong>Modern 3D Frosted Glass Streaming Hub for Movies, Series, Anime, Live TV, Sports & Music</strong>
 </p>
 
 <p align="center">
@@ -18,35 +18,34 @@
 
 ---
 
-**AnyFilm Web** reimagines the original AnyFilm Android client for modern browsers with a responsive **Liquid Obsidian Glass** UI, unified **React + TypeScript** frontend, and an ultra-fast **Node.js TypeScript streaming proxy backend** that handles provider signing, HLS/DASH segment rewriting, ClearKey DRM, subtitle conversion, and CORS-free playback.
+**DLIX** is a modern **3D Frosted Glass** web streaming platform built with a unified **React + TypeScript** frontend and an ultra-fast **Node.js + Express TypeScript** streaming proxy backend handling provider resolution, DoH DNS bypass, HLS/DASH segment rewriting, ClearKey DRM, subtitle conversion, and CORS-free playback.
 
-## ✨ Highlights & Upgrades Over the Original App
+## ✨ Key Features
 
-- **Modern Glassmorphic Interface**: Frosted translucent cards, ambient `averageHue` backdrop glows, BlurHash canvas placeholders, instant skeleton loading (no artificial 7-second splash delay), desktop floating header + mobile bottom glass dock, and live accent theme switching (`Cinema Crimson`, `Neon Rose`, `Electric Cyan`, `Amber Gold`, `Neon Emerald`).
-- **Command Search (`Ctrl+K` / `/`)**: Instant debounced search palette and full multi-page search view with Movie/Series filtering.
-- **High-Speed Dual-Engine Video Player (`hls.js` + `shaka-player`)**:
-  - Real Adaptive Bitrate (ABR) quality switching & multi-audio tracks.
-  - **Zero-rebuffer subtitle engine** with automatic `.srt` → `.vtt` conversion and **real-time Subtitle Sync Offset (`±0.5s`)** without reloading or rewinding video.
+- **DLIX 3D Glass UI**: Frosted translucent glass panels, indigo & coral-rose ambient glows, BlurHash canvas placeholders, instant skeleton loading, desktop floating glass header + mobile bottom dock, and customizable themes (`DLIX 3D Glass`, `Cinema Crimson`, `Neon Rose`, `Electric Cyan`, `Amber Gold`, `Neon Emerald`).
+- **Command Search (`Ctrl+K` / `/`)**: Instant debounced search palette and full multi-page search view with year-sorted latest recommendations and Movie/Series filtering.
+- **Dual-Engine Video Player (`hls.js` + `shaka-player`)**:
+  - **Auto (Highest First)** default quality with adaptive network scaling, plus **Fixed Manual Quality Locking** (`4K`, `1080p`, `720p`, `480p`, `360p`) and real decoded resolution diagnostics.
+  - **Zero-rebuffer subtitle engine** with automatic `.srt` → `.vtt` conversion and **real-time Subtitle Sync Offset (`±0.5s`)**.
   - **Skip Intro / Skip Outro**, Picture-in-Picture, `0.75x–2x` speed control, double-click ±10s seek, hover timestamp scrub preview, and keyboard shortcuts (`?`).
-- **Unlocked & Fixed Multi-Provider Engine**:
-  - **MovieBox**: Parallelized search & 4-tier subtitle lookup (instead of 30–60 sequential blocking calls), fixed `US` timezone/IP mapping, infinite 401 guard on `visitor-login`, and real resolution detection without duplicate fake entries.
-  - **Castle**: Bounded in-memory preview `.m3u8` segment expansion (`MAX_SEGMENTS = 10000`) with zero-padded segment preservation, concurrent `1080p`/`480p` probing, and fixed multi-season display (`Seasons 2+`).
-  - **AniFam**: Concurrent episode/source resolution with Sub/Dub switching and Skip Intro markers.
-  - **MX Player**: Unlocked as an active provider with cold-start TV detail season resolution and fixed `"null"` URL/title handling.
-  - **PikaShow**: Fixed multi-server `/v/` → `/e/` replacement and exact season/episode matching.
-  - **OTT Hubs**: Dedicated platform hubs for Netflix, Prime Video, JioHotstar, Disney+, Apple TV+, HBO Max (fixed `with_companies`), Crunchyroll, MX Player, PikaShow, Sony LIV, and ZEE5.
+- **Multi-Provider Streaming Integrations**:
+  - **MovieBox**: Dual H5 MP4 (`mzfi.me`) + signed DASH HEVC (`X-MB-Token`) resolution, regional catalog routing, and multi-language subtitles.
+  - **Castle**: Multi-host failover with DoH fallback, concurrent quality probing, and multi-season episode listing.
+  - **PikaShow**: DoH (`manoda.co`) resolution with headerless CDN HLS proxy (including `.txt` disguised manifests).
+  - **AniFam**: Concurrent Sub/Dub resolution with Skip Intro markers.
+  - **MX Player**: Native Indian web shows and movies with season resolution.
+  - **OTT Hubs**: Dedicated hubs for Netflix, Prime Video, JioHotstar, Disney+, Apple TV+, HBO Max, Crunchyroll, MX Player, PikaShow, Sony LIV, and ZEE5.
 - **Live TV & Live Sports**:
-  - `India Geo-Locked` (JioTV+, Sony LIV, FanCode live match filter, Cricket Live, SunXT, DishTV, Waves, LG TV), `AnyFilm TV`, and `iptv-org` global packs.
-  - Automatic worker edge fallback cycling + **W3C ClearKey DRM** via `shaka-player` + server-side `.m3u8`/`.mpd` token proxy.
-- **Music Hub & Synced Lyrics**:
-  - Parallelized feeds for **YouTube Music** (with InnerTube client-matched `User-Agent` audio proxying), **JioSaavn** (DES-ECB), **Gaana** (AES-CBC with fixed artist parsing), and **Karaoke Mugen**, plus **LRCLIB** click-to-seek synced lyrics.
+  - `India Geo-Locked`, `DLIX TV (Global FAST)`, and `iptv-org` global packs with automatic edge cycling and **W3C ClearKey DRM** via `shaka-player`.
+- **DLIX Music & Synced Lyrics**:
+  - **YouTube Music**, **JioSaavn**, **Gaana**, and **Karaoke Mugen**, plus **LRCLIB** click-to-seek synced lyrics.
 
 ---
 
 ## 🚀 Getting Started
 
 ### Prerequisites
-- **Node.js 20+** (tested on Node 24)
+- **Node.js 20+**
 
 ### Local Development
 ```bash
@@ -65,13 +64,13 @@ npm start
 
 ### Deploy via Docker
 ```bash
-docker build -t anyfilm-web .
-docker run -p 3001:3001 anyfilm-web
+docker build -t dlix-web .
+docker run -p 3001:3001 dlix-web
 ```
 
 ### Upload to GitHub
 ```bash
-git remote add origin https://github.com/<your-username>/anyfilm-web.git
+git remote add origin https://github.com/<your-username>/dlix-web.git
 git branch -M main
 git push -u origin main
 ```
@@ -80,4 +79,4 @@ git push -u origin main
 
 ## 📄 License
 
-Licensed under the [MIT License](LICENSE). Original AnyFilm concept and Android project by **solo12345689**.
+Licensed under the [MIT License](LICENSE).

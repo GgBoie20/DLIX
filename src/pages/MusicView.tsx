@@ -227,7 +227,7 @@ export const MusicView: React.FC = () => {
 
           <div className="glass-panel flex flex-col gap-5 rounded-3xl p-5 sm:flex-row sm:items-center">
             <img
-              src={activePlaylist.artworkUrl || '/assets/logo.png'}
+              src={activePlaylist.artworkUrl || '/assets/dlix-logo.svg'}
               alt={activePlaylist.title}
               className="h-32 w-32 rounded-2xl object-cover shadow-xl"
             />
@@ -293,7 +293,7 @@ export const MusicView: React.FC = () => {
                   className="glass-panel flex items-center gap-3 rounded-2xl p-2.5 text-left hover:bg-white/10"
                 >
                   <img
-                    src={item.playlist.artworkUrl || '/assets/logo.png'}
+                    src={item.playlist.artworkUrl || '/assets/dlix-logo.svg'}
                     alt={item.playlist.title}
                     className="h-12 w-12 rounded-xl object-cover"
                   />
@@ -357,7 +357,7 @@ export const MusicView: React.FC = () => {
                         >
                           <div className="relative aspect-square w-full overflow-hidden rounded-xl bg-zinc-900">
                             <img
-                              src={pl.artworkUrl || '/assets/logo.png'}
+                              src={pl.artworkUrl || '/assets/dlix-logo.svg'}
                               alt={pl.title}
                               className="h-full w-full object-cover"
                             />
