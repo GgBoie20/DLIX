@@ -15,6 +15,7 @@ import {
   useApp,
 } from '../context/AppContext';
 import { clearClientApiCache } from '../lib/api';
+import { assetUrl } from '../lib/assets';
 
 const THEME_OPTIONS: Array<{ id: AccentTheme; label: string; color: string }> = [
   { id: 'dlix', label: 'DLIX 3D Glass', color: '#ff4c6d' },
@@ -26,12 +27,12 @@ const THEME_OPTIONS: Array<{ id: AccentTheme; label: string; color: string }> = 
 ];
 
 const PROVIDER_LIST: Array<{ id: ProviderId; name: string; desc: string; icon: string }> = [
-  { id: 'moviebox', name: 'MovieBox', desc: '4K/1080p H.264 MP4 & Adaptive streams with multi-language subtitles', icon: '/assets/icons/ic_provider_moviebox.png' },
-  { id: 'castle', name: 'Castle', desc: 'Fast HD streams with Hindi & regional dubs', icon: '/assets/icons/ic_provider_castle.png' },
-  { id: 'pikashow', name: 'PikaShow', desc: 'Bollywood, Hollywood & Web Series with DoH CDN bypass', icon: '/assets/icons/ic_ott_pikashow.jpg' },
-  { id: 'anifam', name: 'AniFam', desc: 'Dedicated Anime Sub/Dub catalog with Skip Intro', icon: '/assets/icons/ic_provider_anifam.png' },
-  { id: 'mxplayer', name: 'MX Player', desc: 'Unlocked native Indian web shows & movies', icon: '/assets/icons/ic_ott_mxplayer.png' },
-  { id: 'music', name: 'Music Mode', desc: 'YT Music, JioSaavn, Gaana & Karaoke Mugen', icon: '/assets/icons/ic_provider_music.webp' },
+  { id: 'moviebox', name: 'MovieBox', desc: '4K/1080p H.264 MP4 & Adaptive streams with multi-language subtitles', icon: assetUrl('assets/icons/ic_provider_moviebox.png') },
+  { id: 'castle', name: 'Castle', desc: 'Fast HD streams with Hindi & regional dubs', icon: assetUrl('assets/icons/ic_provider_castle.png') },
+  { id: 'pikashow', name: 'PikaShow', desc: 'Bollywood, Hollywood & Web Series with DoH CDN bypass', icon: assetUrl('assets/icons/ic_ott_pikashow.jpg') },
+  { id: 'anifam', name: 'AniFam', desc: 'Dedicated Anime Sub/Dub catalog with Skip Intro', icon: assetUrl('assets/icons/ic_provider_anifam.png') },
+  { id: 'mxplayer', name: 'MX Player', desc: 'Unlocked native Indian web shows & movies', icon: assetUrl('assets/icons/ic_ott_mxplayer.png') },
+  { id: 'music', name: 'Music Mode', desc: 'YT Music, JioSaavn, Gaana & Karaoke Mugen', icon: assetUrl('assets/icons/ic_provider_music.webp') },
 ];
 
 export const SettingsView: React.FC = () => {

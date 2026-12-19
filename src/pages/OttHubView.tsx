@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { ArrowLeft, Loader2, Search, X } from 'lucide-react';
 import type { MovieSubject, OttPlatform } from '@shared/types';
 import { fetchOttHub, searchContent, type OttHubResponse } from '../lib/api';
+import { assetUrl } from '../lib/assets';
 import { useApp } from '../context/AppContext';
 import { HeroCarousel } from '../components/HeroCarousel';
 import { HorizontalShelf, MovieCard } from '../components/MovieCard';
@@ -76,7 +77,7 @@ export const OttHubView: React.FC<{
             <ArrowLeft className="h-4 w-4" />
             <span>Back</span>
           </button>
-          <img src={platform.icon} alt={platform.name} className="h-11 w-11 rounded-2xl object-cover shadow-lg" />
+          <img src={assetUrl(platform.icon)} alt={platform.name} className="h-11 w-11 rounded-2xl object-cover shadow-lg" />
           <div>
             <h1 className="font-display text-2xl font-black text-white">{platform.name} Hub</h1>
             <p className="text-xs text-zinc-400">Curated movies, series, and trending genres</p>

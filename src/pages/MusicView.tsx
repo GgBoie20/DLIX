@@ -19,12 +19,13 @@ import type {
 } from '@shared/types';
 import { fetchMusicHome, fetchMusicPlaylist, searchMusicApi } from '../lib/api';
 import { useApp } from '../context/AppContext';
+import { assetUrl } from '../lib/assets';
 
 const MUSIC_SOURCES: Array<{ id: MusicSource; name: string; icon: string }> = [
-  { id: 'ytmusic', name: 'YT Music', icon: '/assets/icons/ic_provider_music.webp' },
-  { id: 'jiosaavn', name: 'JioSaavn', icon: '/assets/icons/ic_music_jiosaavn.jpg' },
-  { id: 'gaana', name: 'Gaana', icon: '/assets/icons/ic_music_gaana.webp' },
-  { id: 'karamoe', name: 'Karaoke Mugen', icon: '/assets/icons/ic_music_karamoe.png' },
+  { id: 'ytmusic', name: 'YT Music', icon: assetUrl('assets/icons/ic_provider_music.webp') },
+  { id: 'jiosaavn', name: 'JioSaavn', icon: assetUrl('assets/icons/ic_music_jiosaavn.jpg') },
+  { id: 'gaana', name: 'Gaana', icon: assetUrl('assets/icons/ic_music_gaana.webp') },
+  { id: 'karamoe', name: 'Karaoke Mugen', icon: assetUrl('assets/icons/ic_music_karamoe.png') },
 ];
 
 export const MusicView: React.FC = () => {
@@ -227,7 +228,7 @@ export const MusicView: React.FC = () => {
 
           <div className="glass-panel flex flex-col gap-5 rounded-3xl p-5 sm:flex-row sm:items-center">
             <img
-              src={activePlaylist.artworkUrl || '/assets/dlix-logo.svg'}
+              src={activePlaylist.artworkUrl || assetUrl('assets/dlix-logo.svg')}
               alt={activePlaylist.title}
               className="h-32 w-32 rounded-2xl object-cover shadow-xl"
             />
@@ -293,7 +294,7 @@ export const MusicView: React.FC = () => {
                   className="glass-panel flex items-center gap-3 rounded-2xl p-2.5 text-left hover:bg-white/10"
                 >
                   <img
-                    src={item.playlist.artworkUrl || '/assets/dlix-logo.svg'}
+                    src={item.playlist.artworkUrl || assetUrl('assets/dlix-logo.svg')}
                     alt={item.playlist.title}
                     className="h-12 w-12 rounded-xl object-cover"
                   />
@@ -357,7 +358,7 @@ export const MusicView: React.FC = () => {
                         >
                           <div className="relative aspect-square w-full overflow-hidden rounded-xl bg-zinc-900">
                             <img
-                              src={pl.artworkUrl || '/assets/dlix-logo.svg'}
+                              src={pl.artworkUrl || assetUrl('assets/dlix-logo.svg')}
                               alt={pl.title}
                               className="h-full w-full object-cover"
                             />

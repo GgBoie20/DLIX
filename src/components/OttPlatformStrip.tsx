@@ -1,5 +1,6 @@
 import React from 'react';
 import type { OttPlatform } from '@shared/types';
+import { assetUrl } from '../lib/assets';
 
 export const OttPlatformStrip: React.FC<{
   platforms: OttPlatform[];
@@ -24,7 +25,7 @@ export const OttPlatformStrip: React.FC<{
             className="glass-panel group flex shrink-0 items-center gap-2.5 rounded-2xl p-2 pr-3.5 transition-all hover:-translate-y-0.5 hover:border-white/25 hover:bg-white/10"
           >
             <img
-              src={platform.icon}
+              src={assetUrl(platform.icon)}
               alt={platform.name}
               className="h-10 w-10 rounded-xl object-cover shadow-md transition group-hover:scale-105"
             />

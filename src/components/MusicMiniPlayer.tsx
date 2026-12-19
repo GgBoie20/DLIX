@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { MusicLyrics } from '@shared/types';
 import { fetchLyrics } from '../lib/api';
+import { assetUrl } from '../lib/assets';
 import { useApp } from '../context/AppContext';
 
 function fmtAudio(sec: number): string {
@@ -171,7 +172,7 @@ export const MusicMiniPlayer: React.FC = () => {
               {/* Left Cover & Transport */}
               <div className="glass-panel flex flex-col items-center rounded-3xl p-6 sm:p-8">
                 <img
-                  src={musicTrack.artworkUrl || '/assets/dlix-logo.svg'}
+                  src={musicTrack.artworkUrl || assetUrl('assets/dlix-logo.svg')}
                   alt={musicTrack.title}
                   className="aspect-square w-full max-w-xs rounded-2xl object-cover shadow-2xl ring-1 ring-white/15"
                 />

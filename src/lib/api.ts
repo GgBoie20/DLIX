@@ -17,14 +17,46 @@ import type {
 import { TtlLruCache } from './clientCache';
 
 const clientCache = new TtlLruCache<unknown>(250);
+const API_BASE = ((import.meta.env.VITE_API_BASE as string | undefined) ?? '').replace(/\/+$/, '');
+
+function prefixProxyUrls<T>(value: T): T {
+  if (!API_BASE || value == null) return value;
+  if (typeof value === 'string') {
+    return (value.startsWith('/api/') ? `${API_BASE}${value}` : value) as unknown as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => prefixProxyUrls(item)) as unknown as T;
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = prefixProxyUrls(v);
+    }
+    return out as T;
+  }
+  return value;
+}
 
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const targetUrl = API_BASE && url.startsWith('/api') ? `${API_BASE}${url}` : url;
+  const res = await fetch(targetUrl, init);
+  const contentType = res.headers.get('content-type') || '';
   if (!res.ok) {
+    if (!contentType.includes('application/json') && res.status === 404) {
+      throw new Error(
+        'Streaming backend API is not reachable on this static host. Deploy the Node server and set VITE_API_BASE, or run locally with `npm run dev`.',
+      );
+    }
     const body = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
     throw new Error((body as { error?: string }).error || `Request failed (${res.status})`);
   }
-  return (await res.json()) as T;
+  if (!contentType.includes('application/json')) {
+    throw new Error(
+      'Streaming backend API returned non-JSON output. Ensure the Node server is running or VITE_API_BASE is configured.',
+    );
+  }
+  const data = (await res.json()) as T;
+  return prefixProxyUrls(data);
 }
 
 export function clearClientApiCache(): void {

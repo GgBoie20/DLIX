@@ -10,14 +10,15 @@ import {
 } from 'lucide-react';
 import type { ProviderId } from '@shared/types';
 import { useApp, type MainTab } from '../context/AppContext';
+import { assetUrl } from '../lib/assets';
 
 const PROVIDERS: Array<{ id: ProviderId; name: string; tag: string; icon: string }> = [
-  { id: 'moviebox', name: 'MovieBox', tag: 'Fast Multi-CDN HD', icon: '/assets/icons/ic_provider_moviebox.png' },
-  { id: 'castle', name: 'Castle', tag: 'Dual Audio & HD', icon: '/assets/icons/ic_provider_castle.png' },
-  { id: 'pikashow', name: 'PikaShow', tag: 'Bollywood & Series', icon: '/assets/icons/ic_ott_pikashow.jpg' },
-  { id: 'anifam', name: 'AniFam', tag: 'Anime Sub & Dub', icon: '/assets/icons/ic_provider_anifam.png' },
-  { id: 'mxplayer', name: 'MX Player', tag: 'Indian & Regional', icon: '/assets/icons/ic_ott_mxplayer.png' },
-  { id: 'music', name: 'Music Hub', tag: 'Hi-Fi & Lyrics', icon: '/assets/icons/ic_provider_music.webp' },
+  { id: 'moviebox', name: 'MovieBox', tag: 'Fast Multi-CDN HD', icon: assetUrl('assets/icons/ic_provider_moviebox.png') },
+  { id: 'castle', name: 'Castle', tag: 'Dual Audio & HD', icon: assetUrl('assets/icons/ic_provider_castle.png') },
+  { id: 'pikashow', name: 'PikaShow', tag: 'Bollywood & Series', icon: assetUrl('assets/icons/ic_ott_pikashow.jpg') },
+  { id: 'anifam', name: 'AniFam', tag: 'Anime Sub & Dub', icon: assetUrl('assets/icons/ic_provider_anifam.png') },
+  { id: 'mxplayer', name: 'MX Player', tag: 'Indian & Regional', icon: assetUrl('assets/icons/ic_ott_mxplayer.png') },
+  { id: 'music', name: 'Music Hub', tag: 'Hi-Fi & Lyrics', icon: assetUrl('assets/icons/ic_provider_music.webp') },
 ];
 
 export const TopGlassNav: React.FC = () => {
@@ -60,7 +61,7 @@ export const TopGlassNav: React.FC = () => {
             className="group flex items-center gap-2.5 text-left transition hover:opacity-95"
           >
             <img
-              src="/assets/dlix-logo.svg"
+              src={assetUrl('assets/dlix-logo.svg')}
               alt="DLIX"
               className="h-10 w-10 object-contain drop-shadow-[0_6px_12px_rgba(255,76,109,0.3)] transition-transform duration-300 [transform:perspective(200px)_rotateY(-8deg)_rotateX(4deg)] group-hover:scale-105 group-hover:[transform:perspective(200px)_rotateY(0deg)_rotateX(0deg)]"
             />
