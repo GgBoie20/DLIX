@@ -55,6 +55,10 @@ export interface StreamItem {
   cookie?: string;
   headers?: Record<string, string>;
   format?: 'hls' | 'dash' | 'mp4';
+  drm?: {
+    licenseServers?: Record<string, string>;
+    clearKeys?: Record<string, string>;
+  };
 }
 
 export interface SubtitleItem {

@@ -16,6 +16,8 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@hevcjs/core": "^1.9.3",
+    "@hevcjs/shaka-plugin": "^0.5.11",
     "compression": "^1.8.0",
     "cors": "^2.8.5",
     "express": "^4.21.2",

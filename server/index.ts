@@ -555,6 +555,7 @@ app.use('/DLIX', express.static(clientDist));
 app.use(express.static(clientDist));
 app.get('*', (req, res, next) => {
   if (req.path.startsWith('/api/')) return next();
+  res.setHeader('Cache-Control', 'no-store');
   res.sendFile(path.join(clientDist, 'index.html'), (err) => {
     if (err) res.status(404).send('Run `npm run build` first or use `npm run dev`.');
   });

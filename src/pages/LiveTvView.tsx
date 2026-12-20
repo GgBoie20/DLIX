@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import type HlsType from 'hls.js';
-import type shakaType from 'shaka-player';
+import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
   Globe,
@@ -20,6 +19,7 @@ import {
 } from 'lucide-react';
 import type { CountryItem, LiveChannelPlayData, UnifiedChannel } from '@shared/types';
 import { fetchLiveChannels, fetchLiveCountries, resolveLiveChannel } from '../lib/api';
+import { initializePlaybackEngine, type ActiveEngineKind, type PlaybackHandle } from '../lib/shakaEngine';
 import { useApp } from '../context/AppContext';
 
 const LiveBroadcastPlayer: React.FC<{
@@ -30,8 +30,7 @@ const LiveBroadcastPlayer: React.FC<{
 }> = ({ channel, allChannels, onSelectChannel, onClose }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const hlsRef = useRef<HlsType | null>(null);
-  const shakaRef = useRef<shakaType.Player | null>(null);
+  const engineRef = useRef<PlaybackHandle | null>(null);
 
   const [playData, setPlayData] = useState<LiveChannelPlayData | null>(null);
   const [urlIndex, setUrlIndex] = useState(0);
@@ -41,6 +40,7 @@ const LiveBroadcastPlayer: React.FC<{
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showChannelDrawer, setShowChannelDrawer] = useState(false);
   const [retryTick, setRetryTick] = useState(0);
+  const [activeEngine, setActiveEngine] = useState<ActiveEngineKind>('shaka');
 
   useEffect(() => {
     let active = true;
@@ -76,23 +76,12 @@ const LiveBroadcastPlayer: React.FC<{
     const video = videoRef.current;
     if (!video || !activeUrl || !playData) return;
 
-    let destroyed = false;
+    let cancelled = false;
     setResolving(true);
     setError(null);
 
-    const cleanup = async () => {
-      if (hlsRef.current) {
-        hlsRef.current.destroy();
-        hlsRef.current = null;
-      }
-      if (shakaRef.current) {
-        await shakaRef.current.destroy().catch(() => {});
-        shakaRef.current = null;
-      }
-    };
-
     const advanceFallbackOrError = (reason: string) => {
-      if (destroyed) return;
+      if (cancelled) return;
       if (urlIndex + 1 < candidateUrls.length) {
         setUrlIndex((i) => i + 1);
       } else {
@@ -102,89 +91,55 @@ const LiveBroadcastPlayer: React.FC<{
     };
 
     void (async () => {
-      await cleanup();
-      if (destroyed) return;
+      if (engineRef.current) {
+        await engineRef.current.destroy();
+        engineRef.current = null;
+      }
+      if (cancelled) return;
 
       const hasClearKey = Boolean(playData.clearKeys && Object.keys(playData.clearKeys).length > 0);
-      const useShaka = playData.format === 'dash' || hasClearKey;
+      const handle = await initializePlaybackEngine({
+        video,
+        stream: {
+          quality: 'Live Auto',
+          url: activeUrl,
+          format: playData.format,
+          drm: hasClearKey && playData.clearKeys ? { clearKeys: playData.clearKeys } : undefined,
+        },
+        startTimeSec: 0,
+        qualityMode: 'auto',
+        manualTargetHeight: 0,
+        lowLatencyLive: true,
+        callbacks: {
+          onEngineChange: (eng) => {
+            if (!cancelled) setActiveEngine(eng);
+          },
+          onLevelsChange: () => {},
+          onCurrentHeightChange: () => {},
+          onAudioTracksChange: () => {},
+          onBufferingChange: (buffering) => {
+            if (!cancelled && !buffering) setResolving(false);
+          },
+          onFatalError: (msg) => {
+            advanceFallbackOrError(msg || 'Live stream unavailable on this edge.');
+          },
+        },
+      });
 
-      if (useShaka) {
-        try {
-          const { default: shaka } = await import('shaka-player');
-          if (destroyed) return;
-          shaka.polyfill.installAll();
-          const player = new shaka.Player();
-          await player.attach(video);
-          shakaRef.current = player;
-
-          if (hasClearKey && playData.clearKeys) {
-            player.configure({
-              drm: {
-                clearKeys: playData.clearKeys,
-              },
-            });
-          }
-
-          player.addEventListener('error', () => {
-            advanceFallbackOrError('Broadcast stream unavailable on this edge.');
-          });
-
-          await player.load(activeUrl);
-          if (!destroyed) {
-            setResolving(false);
-            await video.play().catch(() => {});
-          }
-        } catch {
-          advanceFallbackOrError('Unable to initialize ClearKey / DASH live feed.');
-        }
+      if (cancelled) {
+        await handle.destroy();
         return;
       }
-
-      const { default: Hls } = await import('hls.js');
-      if (destroyed) return;
-
-      if (Hls.isSupported() && playData.format !== 'mp4') {
-        const hls = new Hls({
-          enableWorker: true,
-          lowLatencyMode: true,
-          liveSyncDurationCount: 3,
-          manifestLoadingMaxRetry: 2,
-          fragLoadingMaxRetry: 3,
-        });
-        hlsRef.current = hls;
-        hls.loadSource(activeUrl);
-        hls.attachMedia(video);
-
-        hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          if (!destroyed) {
-            setResolving(false);
-            void video.play().catch(() => {});
-          }
-        });
-
-        hls.on(Hls.Events.ERROR, (_evt, data) => {
-          if (data.fatal) {
-            if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-              hls.recoverMediaError();
-            } else {
-              advanceFallbackOrError('Live stream connection dropped. Try another channel or retry.');
-            }
-          }
-        });
-        return;
-      }
-
-      video.src = activeUrl;
-      video.oncanplay = () => {
-        if (!destroyed) setResolving(false);
-      };
-      video.onerror = () => advanceFallbackOrError('Direct stream failed to play.');
-      void video.play().catch(() => {});
+      engineRef.current = handle;
     })();
 
     return () => {
-      destroyed = true;
-      void cleanup();
+      cancelled = true;
+      if (engineRef.current) {
+        const h = engineRef.current;
+        engineRef.current = null;
+        void h.destroy();
+      }
     };
   }, [activeUrl, playData]);
 
@@ -215,7 +170,7 @@ const LiveBroadcastPlayer: React.FC<{
     else await v.requestPictureInPicture().catch(() => {});
   };
 
-  return (
+  const playerOverlay = (
     <div ref={containerRef} className="fixed inset-0 z-50 flex flex-col bg-black">
       <video ref={videoRef} playsInline autoPlay className="h-full w-full object-contain" />
 
@@ -240,6 +195,15 @@ const LiveBroadcastPlayer: React.FC<{
                 LIVE
               </span>
               <span>{channel.category}</span>
+              <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-400">
+                {activeEngine === 'shaka-wasm'
+                  ? 'Shaka WASM HEVC'
+                  : activeEngine === 'shaka'
+                    ? 'Shaka ABR'
+                    : activeEngine === 'hlsjs'
+                      ? 'hls.js'
+                      : 'HTML5'}
+              </span>
               {candidateUrls.length > 1 && (
                 <span className="text-zinc-400">• Edge {urlIndex + 1}/{candidateUrls.length}</span>
               )}
@@ -355,6 +319,8 @@ const LiveBroadcastPlayer: React.FC<{
       )}
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(playerOverlay, document.body) : playerOverlay;
 };
 
 export const LiveTvView: React.FC = () => {
