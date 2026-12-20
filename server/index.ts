@@ -4,7 +4,7 @@ import compression from 'compression';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import type { MusicSource, ProviderId, UnifiedChannel } from '../shared/types.js';
+import type { MovieSubject, MusicSource, PlayInfo, ProviderId, UnifiedChannel } from '../shared/types.js';
 import {
   handleDashPathProxy,
   handleImageProxy,
@@ -14,6 +14,7 @@ import {
 import {
   CASTLE_OTT_PLATFORMS,
   MOVIEBOX_OTT_PLATFORMS,
+  getTmdbDetailMeta,
   getTmdbOttHubData,
   searchTmdb,
   searchTmdbSuggestions,
@@ -360,6 +361,164 @@ function detectSubjectProvider(subjectId: string, activeProvider: ProviderId): P
   return activeProvider === 'music' ? 'moviebox' : activeProvider;
 }
 
+function normalizeTitleKey(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/['’]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function buildTitleVariants(rawTitle: string): string[] {
+  const clean = rawTitle.trim();
+  if (!clean) return [];
+  const noYear = clean.replace(/\s*[\[(](?:19|20)\d{2}[\])]\s*$/g, '').trim();
+  const spacePunct = noYear.replace(/[:\-–—]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return Array.from(new Set([clean, noYear, spacePunct].filter((s) => s.length >= 2)));
+}
+
+function scoreTitleCandidate(candidateName: string, targetNorm: string): number {
+  const candNorm = normalizeTitleKey(candidateName);
+  if (!candNorm || !targetNorm) return 0;
+  if (candNorm === targetNorm) return 100;
+  if (candNorm.startsWith(targetNorm) || targetNorm.startsWith(candNorm)) {
+    return 75 - Math.min(25, Math.abs(candNorm.length - targetNorm.length));
+  }
+  if (candNorm.includes(targetNorm) || targetNorm.includes(candNorm)) {
+    return 45 - Math.min(25, Math.abs(candNorm.length - targetNorm.length));
+  }
+  return 10;
+}
+
+async function searchByProvider(
+  provider: ProviderId,
+  query: string,
+  region: string,
+): Promise<MovieSubject[]> {
+  try {
+    switch (provider) {
+      case 'castle':
+        return await searchCastle(query, 1);
+      case 'anifam':
+        return await searchAniFam(query, 1);
+      case 'pikashow':
+        return await searchPikaShow(query);
+      case 'mxplayer':
+        return await searchMxPlayer(query);
+      case 'moviebox':
+      default:
+        return await searchMovieBox(query, 1, region);
+    }
+  } catch {
+    return [];
+  }
+}
+
+type ResolvableProviderId = ProviderId | 'tmdb';
+
+async function fetchProviderDetail(
+  provider: ResolvableProviderId,
+  subjectId: string,
+  region: string,
+): Promise<{ detail: MovieSubject | null; recommendations: MovieSubject[] }> {
+  switch (provider) {
+    case 'pikashow':
+      return getPikaShowDetail(subjectId);
+    case 'castle':
+      return getCastleDetail(subjectId);
+    case 'anifam':
+      return getAniFamDetail(subjectId);
+    case 'mxplayer':
+      return getMxPlayerDetail(subjectId);
+    case 'tmdb':
+      return getTmdbDetailMeta(subjectId);
+    case 'moviebox':
+    default:
+      return getMovieBoxDetail(subjectId, region);
+  }
+}
+
+async function fetchProviderPlay(
+  provider: ResolvableProviderId,
+  subjectId: string,
+  season: number,
+  episode: number,
+  resourceId: string | undefined,
+  region: string,
+): Promise<PlayInfo> {
+  switch (provider) {
+    case 'pikashow':
+      return getPikaShowPlayInfo(subjectId, season, episode, resourceId);
+    case 'castle':
+      return getCastlePlayInfo(subjectId, season, episode, resourceId);
+    case 'anifam':
+      return getAniFamPlayInfo(subjectId, episode, resourceId);
+    case 'mxplayer':
+      return getMxPlayerPlayInfo(subjectId, season, episode);
+    case 'tmdb':
+      return { streamList: [], subTitleList: [] };
+    case 'moviebox':
+    default:
+      return getMovieBoxPlayInfo(subjectId, season, episode, resourceId, region);
+  }
+}
+
+async function findPlayableCandidatesAcrossProviders(
+  titleHint: string,
+  preferredProvider: ProviderId,
+  region: string,
+  excludeProviders: ResolvableProviderId[] = [],
+): Promise<Array<{ id: string; provider: ResolvableProviderId; subject: MovieSubject; score: number }>> {
+  const queries = buildTitleVariants(titleHint);
+  if (queries.length === 0) return [];
+
+  const targetNorm = normalizeTitleKey(queries[0]);
+  const excluded = new Set<ResolvableProviderId>(['tmdb', 'music', ...excludeProviders]);
+  const orderedProviders = Array.from(
+    new Set<ProviderId>([preferredProvider, 'moviebox', 'castle', 'pikashow', 'anifam', 'mxplayer']),
+  ).filter((p) => !excluded.has(p));
+
+  const ranked: Array<{ id: string; provider: ResolvableProviderId; subject: MovieSubject; score: number }> = [];
+
+  for (const q of queries) {
+    const settled = await Promise.all(
+      orderedProviders.map(async (prov, idx) => {
+        const list = await searchByProvider(prov, q, region);
+        if (list.length === 0) return null;
+        let best = list[0];
+        let bestScore = scoreTitleCandidate(best.name, targetNorm);
+        for (const item of list.slice(1, 8)) {
+          const s = scoreTitleCandidate(item.name, targetNorm);
+          if (s > bestScore) {
+            best = item;
+            bestScore = s;
+          }
+        }
+        return {
+          id: best.id,
+          provider: detectSubjectProvider(best.id, prov),
+          subject: best,
+          score: bestScore + (idx === 0 ? 5 : 0),
+        };
+      }),
+    );
+
+    for (const hit of settled) {
+      if (hit && hit.score >= 30) ranked.push(hit);
+    }
+    if (ranked.some((h) => h.score >= 95)) break;
+  }
+
+  const seenIds = new Set<string>();
+  return ranked
+    .sort((a, b) => b.score - a.score)
+    .filter((entry) => {
+      if (seenIds.has(entry.id)) return false;
+      seenIds.add(entry.id);
+      return true;
+    });
+}
+
 app.get('/api/detail/:subjectId', async (req, res) => {
   const { subjectId } = req.params;
   const activeProvider = (String(req.query.provider || 'moviebox') as ProviderId);
@@ -369,41 +528,65 @@ app.get('/api/detail/:subjectId', async (req, res) => {
   try {
     let targetId = subjectId;
     let targetProvider = detectSubjectProvider(subjectId, activeProvider);
+    let fallbackCandidates: Array<{ id: string; provider: ResolvableProviderId; subject: MovieSubject; score: number }> = [];
 
-    // Bridge TMDB discovery items directly to playable MovieBox/Castle/AniFam entries!
+    // Bridge TMDB discovery items to playable MovieBox/Castle/PikaShow/AniFam/MXPlayer entries
     if (targetProvider === 'tmdb' && titleHint) {
-      const searchRes =
-        activeProvider === 'castle'
-          ? await searchCastle(titleHint, 1)
-          : activeProvider === 'anifam'
-            ? await searchAniFam(titleHint, 1)
-            : await searchMovieBox(titleHint, 1, region);
-      const exact =
-        searchRes.find((x) => x.name.toLowerCase() === titleHint.toLowerCase()) ?? searchRes[0];
-      if (exact) {
-        targetId = exact.id;
-        targetProvider = detectSubjectProvider(exact.id, activeProvider);
+      fallbackCandidates = await findPlayableCandidatesAcrossProviders(titleHint, activeProvider, region);
+      if (fallbackCandidates[0]) {
+        targetId = fallbackCandidates[0].id;
+        targetProvider = fallbackCandidates[0].provider;
       }
     }
 
-    if (targetProvider === 'pikashow') {
-      res.json(await getPikaShowDetail(targetId));
-      return;
-    }
-    if (targetProvider === 'castle') {
-      res.json(await getCastleDetail(targetId));
-      return;
-    }
-    if (targetProvider === 'anifam') {
-      res.json(await getAniFamDetail(targetId));
-      return;
-    }
-    if (targetProvider === 'mxplayer') {
-      res.json(await getMxPlayerDetail(targetId));
-      return;
+    let result = await fetchProviderDetail(targetProvider, targetId, region);
+
+    // Fallback across other playable providers when primary returns null or lacks TV episodes
+    const needsFallback =
+      !result.detail || (result.detail.isTvShow && result.detail.seasonList.length === 0);
+
+    if (needsFallback && titleHint) {
+      if (fallbackCandidates.length === 0) {
+        fallbackCandidates = await findPlayableCandidatesAcrossProviders(
+          titleHint,
+          activeProvider,
+          region,
+          [targetProvider],
+        );
+      }
+
+      for (const cand of fallbackCandidates.slice(0, 3)) {
+        if (cand.id === targetId) continue;
+        const alt = await fetchProviderDetail(cand.provider, cand.id, region);
+        if (alt.detail && (!alt.detail.isTvShow || alt.detail.seasonList.length > 0)) {
+          result = alt;
+          break;
+        }
+        if (!result.detail && alt.detail) {
+          result = alt;
+        }
+      }
     }
 
-    res.json(await getMovieBoxDetail(targetId, region));
+    // Backfill TMDB metadata & season/episode listings if this item came from TMDB and playable providers lacked episodes
+    if (subjectId.startsWith('tmdb_') && (!result.detail || (result.detail.isTvShow && result.detail.seasonList.length === 0))) {
+      const tmdbMeta = await getTmdbDetailMeta(subjectId, result.detail?.isTvShow);
+      if (!result.detail && tmdbMeta.detail) {
+        result = tmdbMeta;
+      } else if (result.detail && result.detail.seasonList.length === 0 && tmdbMeta.detail?.seasonList.length) {
+        result = {
+          detail: {
+            ...result.detail,
+            isTvShow: true,
+            seasonList: tmdbMeta.detail.seasonList,
+            totalSeasons: tmdbMeta.detail.totalSeasons,
+          },
+          recommendations: result.recommendations.length > 0 ? result.recommendations : tmdbMeta.recommendations,
+        };
+      }
+    }
+
+    res.json(result);
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Detail fetch failed' });
   }
@@ -421,40 +604,41 @@ app.get('/api/play/:subjectId', async (req, res) => {
   try {
     let targetId = subjectId;
     let targetProvider = detectSubjectProvider(subjectId, activeProvider);
+    let fallbackCandidates: Array<{ id: string; provider: ResolvableProviderId; subject: MovieSubject; score: number }> = [];
 
     if (targetProvider === 'tmdb' && titleHint) {
-      const searchRes =
-        activeProvider === 'castle'
-          ? await searchCastle(titleHint, 1)
-          : activeProvider === 'anifam'
-            ? await searchAniFam(titleHint, 1)
-            : await searchMovieBox(titleHint, 1, region);
-      const exact =
-        searchRes.find((x) => x.name.toLowerCase() === titleHint.toLowerCase()) ?? searchRes[0];
-      if (exact) {
-        targetId = exact.id;
-        targetProvider = detectSubjectProvider(exact.id, activeProvider);
+      fallbackCandidates = await findPlayableCandidatesAcrossProviders(titleHint, activeProvider, region);
+      if (fallbackCandidates[0]) {
+        targetId = fallbackCandidates[0].id;
+        targetProvider = fallbackCandidates[0].provider;
       }
     }
 
-    if (targetProvider === 'pikashow') {
-      res.json(await getPikaShowPlayInfo(targetId, season, episode, resourceId));
-      return;
-    }
-    if (targetProvider === 'castle') {
-      res.json(await getCastlePlayInfo(targetId, season, episode, resourceId));
-      return;
-    }
-    if (targetProvider === 'anifam') {
-      res.json(await getAniFamPlayInfo(targetId, episode, resourceId));
-      return;
-    }
-    if (targetProvider === 'mxplayer') {
-      res.json(await getMxPlayerPlayInfo(targetId, season, episode));
-      return;
+    let playResult = await fetchProviderPlay(targetProvider, targetId, season, episode, resourceId, region);
+
+    // If selected provider/entry returned 0 playable streams, fall back to other providers matching this title
+    const lookupTitle = playResult.resolvedTitle || titleHint;
+    if (playResult.streamList.length === 0 && lookupTitle) {
+      if (fallbackCandidates.length === 0) {
+        fallbackCandidates = await findPlayableCandidatesAcrossProviders(
+          lookupTitle,
+          activeProvider,
+          region,
+          targetProvider === 'tmdb' ? [] : [targetProvider],
+        );
+      }
+
+      for (const cand of fallbackCandidates.slice(0, 3)) {
+        if (cand.id === targetId && cand.provider === targetProvider) continue;
+        const altPlay = await fetchProviderPlay(cand.provider, cand.id, season, episode, undefined, region);
+        if (altPlay.streamList.length > 0) {
+          playResult = altPlay;
+          break;
+        }
+      }
     }
 
-    res.json(await getMovieBoxPlayInfo(targetId, season, episode, resourceId, region));
+    res.json(playResult);
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Play info failed' });
   }

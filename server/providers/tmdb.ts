@@ -1,6 +1,7 @@
-import type { MovieSubject, OttPlatform } from '../../shared/types.js';
+import type { CastMember, EpisodeInfo, MovieSubject, OttPlatform, SeasonInfo } from '../../shared/types.js';
 import { getOptimalImageUrl } from '../../shared/image.js';
 import { TtlLruCache, dedupeInFlight } from '../utils/cache.js';
+import { dohFetchJson } from '../utils/doh.js';
 import { fetchJson } from '../utils/http.js';
 
 const TMDB_BASE = 'https://api.themoviedb.org/3';
@@ -60,13 +61,49 @@ interface TmdbRawItem {
   media_type?: string;
 }
 
+interface TmdbDetailRaw extends TmdbRawItem {
+  runtime?: number | null;
+  episode_run_time?: number[];
+  genres?: Array<{ id: number; name: string }>;
+  number_of_seasons?: number | null;
+  seasons?: Array<{
+    season_number?: number;
+    episode_count?: number;
+    name?: string;
+  }>;
+  credits?: {
+    cast?: Array<{
+      name?: string;
+      character?: string;
+      profile_path?: string | null;
+    }>;
+  };
+  recommendations?: {
+    results?: TmdbRawItem[];
+  };
+}
+
+interface TmdbSeasonRaw {
+  season_number?: number;
+  episodes?: Array<{
+    episode_number?: number;
+    name?: string;
+    overview?: string;
+    runtime?: number | null;
+    still_path?: string | null;
+  }>;
+}
+
 interface TmdbPagedResponse {
   results?: TmdbRawItem[];
 }
 
-async function tmdbRequest(endpoint: string, params: Record<string, string> = {}): Promise<TmdbPagedResponse | null> {
+async function tmdbRequest<T = TmdbPagedResponse>(
+  endpoint: string,
+  params: Record<string, string> = {},
+): Promise<T | null> {
   const cacheKey = `${endpoint}|${JSON.stringify(params)}`;
-  const cached = tmdbCache.get(cacheKey) as TmdbPagedResponse | undefined;
+  const cached = tmdbCache.get(cacheKey) as T | undefined;
   if (cached) return cached;
 
   return dedupeInFlight(`tmdb:${cacheKey}`, async () => {
@@ -77,17 +114,37 @@ async function tmdbRequest(endpoint: string, params: Record<string, string> = {}
       for (const [k, v] of Object.entries(params)) {
         url.searchParams.set(k, v);
       }
-      const { ok, status, data } = await fetchJson<TmdbPagedResponse>(url.toString(), {
-        timeoutMs: 8000,
-        headers: { Accept: 'application/json' },
-      });
-      if (ok && data) {
-        activeKeyIdx = idx;
-        tmdbCache.set(cacheKey, data, 10 * 60 * 1000);
-        return data;
+
+      let res: { ok: boolean; status: number; data: T | null } | null = null;
+      try {
+        res = await fetchJson<T>(url.toString(), {
+          timeoutMs: 7000,
+          headers: { Accept: 'application/json' },
+        });
+      } catch {
+        res = null;
       }
-      // Don't burn through keys on 400 validation errors
-      if (status === 400) return null;
+
+      // Bypass ISP DNS blocks / timeouts via DoH fallback (1.1.1.1 / 8.8.8.8)
+      if (!res?.ok || !res.data) {
+        try {
+          const dohRes = await dohFetchJson<T>(url.toString(), {
+            timeoutMs: 9000,
+            headers: { Accept: 'application/json' },
+          });
+          res = { ok: dohRes.ok, status: dohRes.status, data: dohRes.data };
+        } catch {
+          res = null;
+        }
+      }
+
+      if (res?.ok && res.data) {
+        activeKeyIdx = idx;
+        tmdbCache.set(cacheKey, res.data, 10 * 60 * 1000);
+        return res.data;
+      }
+      // Don't burn through keys on 400/404 validation errors
+      if (res?.status === 400 || res?.status === 404) return null;
     }
     return null;
   });
@@ -221,4 +278,128 @@ export async function searchTmdbPosterFallback(title: string): Promise<string | 
   const multi = await tmdbRequest('search/multi', { query: title, include_adult: 'false', page: '1' });
   const hit = (multi?.results ?? []).find((r) => Boolean(r.poster_path));
   return hit?.poster_path ? getOptimalImageUrl(`https://image.tmdb.org/t/p/w500${hit.poster_path}`, 360) : null;
+}
+
+export async function getTmdbDetailMeta(
+  rawId: string,
+  isTvHint?: boolean,
+): Promise<{ detail: MovieSubject | null; recommendations: MovieSubject[] }> {
+  const cleanId = rawId.replace(/^tmdb_(?:tv_|movie_)?/i, '').trim();
+  if (!cleanId || !/^\d+$/.test(cleanId)) {
+    return { detail: null, recommendations: [] };
+  }
+
+  const order: Array<'movie' | 'tv'> = /^tmdb_tv_/i.test(rawId)
+    ? ['tv', 'movie']
+    : /^tmdb_movie_/i.test(rawId)
+      ? ['movie', 'tv']
+      : isTvHint
+        ? ['tv', 'movie']
+        : ['movie', 'tv'];
+
+  let mediaType: 'movie' | 'tv' = order[0];
+  let detailRaw: TmdbDetailRaw | null = null;
+
+  for (const kind of order) {
+    const res = await tmdbRequest<TmdbDetailRaw>(`${kind}/${cleanId}`, {
+      append_to_response: 'credits,recommendations',
+    });
+    if (res?.id) {
+      mediaType = kind;
+      detailRaw = res;
+      break;
+    }
+  }
+
+  if (!detailRaw) {
+    return { detail: null, recommendations: [] };
+  }
+
+  const base = mapTmdbItem(detailRaw, mediaType === 'tv');
+  if (!base) {
+    return { detail: null, recommendations: [] };
+  }
+
+  const genres = (detailRaw.genres ?? []).map((g) => g.name).filter(Boolean);
+  const cast: CastMember[] = (detailRaw.credits?.cast ?? [])
+    .slice(0, 12)
+    .map((c): CastMember | null => {
+      const name = c.name?.trim();
+      if (!name) return null;
+      return {
+        name,
+        role: c.character?.trim() || 'Cast',
+        avatar: c.profile_path ? getOptimalImageUrl(`https://image.tmdb.org/t/p/w185${c.profile_path}`, 185) : '',
+      };
+    })
+    .filter((x): x is CastMember => x !== null);
+
+  const runtimeMin = detailRaw.runtime || detailRaw.episode_run_time?.[0];
+  const duration = runtimeMin && runtimeMin > 0 ? `${runtimeMin} min` : base.duration;
+
+  const seasonList: SeasonInfo[] = [];
+  if (mediaType === 'tv') {
+    const validSeasons = (detailRaw.seasons ?? []).filter(
+      (s) => Number(s.season_number ?? 0) > 0 && Number(s.episode_count ?? 0) > 0,
+    );
+    // Fetch rich episode names & stills for the first 3 seasons concurrently; synthesize Episode 1..N for any additional seasons
+    const loadedSeasons = await Promise.all(
+      validSeasons.slice(0, 15).map(async (s, idx): Promise<SeasonInfo> => {
+        const sNum = Number(s.season_number ?? idx + 1);
+        const epCount = Math.min(Number(s.episode_count ?? 0), 200);
+        let episodeList: EpisodeInfo[] = [];
+
+        if (idx < 3) {
+          const sData = await tmdbRequest<TmdbSeasonRaw>(`tv/${cleanId}/season/${sNum}`);
+          if (sData?.episodes?.length) {
+            episodeList = sData.episodes.map((ep, epIdx) => {
+              const epNum = Number(ep.episode_number ?? epIdx + 1) || epIdx + 1;
+              return {
+                episode: epNum,
+                title: ep.name?.trim() || `Episode ${epNum}`,
+                duration: ep.runtime && ep.runtime > 0 ? `${ep.runtime} min` : duration || '45 min',
+                stillPath: ep.still_path
+                  ? getOptimalImageUrl(`https://image.tmdb.org/t/p/w500${ep.still_path}`, 360)
+                  : base.backdrop || base.poster,
+              };
+            });
+          }
+        }
+
+        if (episodeList.length === 0) {
+          episodeList = Array.from({ length: epCount }, (_, epIdx) => ({
+            episode: epIdx + 1,
+            title: `Episode ${epIdx + 1}`,
+            duration: duration || '45 min',
+            stillPath: base.backdrop || base.poster,
+          }));
+        }
+
+        return {
+          season: sNum,
+          episodeList,
+          resolutions: [1080, 720, 480],
+          resolutionEpCounts: {},
+        };
+      }),
+    );
+    seasonList.push(...loadedSeasons.sort((a, b) => a.season - b.season));
+  }
+
+  const recommendations = (detailRaw.recommendations?.results ?? [])
+    .map((item) => mapTmdbItem(item, item.media_type ? item.media_type === 'tv' : mediaType === 'tv'))
+    .filter((x): x is MovieSubject => x !== null)
+    .slice(0, 15);
+
+  return {
+    detail: {
+      ...base,
+      genres: genres.length > 0 ? genres : base.genres,
+      duration,
+      cast,
+      totalSeasons: Math.max(detailRaw.number_of_seasons ?? 1, seasonList.length, 1),
+      seasonList,
+    },
+    recommendations,
+  };
 }

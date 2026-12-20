@@ -27,6 +27,7 @@ const H5_UA =
 const H5_UUID = crypto.randomUUID();
 const h5DomainCache = new TtlLruCache<string>(4);
 const h5GuestTokenCache = new TtlLruCache<string>(2);
+let officialBffBlockedUntil = 0;
 
 const HOST_POOL = [
   'https://apig.inmoviebox.com',
@@ -173,6 +174,7 @@ function buildXClientBuild(nowMs: number): string {
 }
 
 async function bootstrapGuestToken(region: string): Promise<string | null> {
+  if (Date.now() < officialBffBlockedUntil) return null;
   const existing = regionalVisitorTokens.get(region);
   if (existing && !isTokenExpired(existing)) return existing;
 
@@ -196,6 +198,7 @@ async function bootstrapGuestToken(region: string): Promise<string | null> {
       regionalVisitorTokens.set(region, token);
       return token;
     }
+    officialBffBlockedUntil = Date.now() + 2 * 60 * 1000;
     return null;
   });
 }
@@ -230,6 +233,11 @@ export async function makeOfficialRequest(
   if (isCacheable && !endpoint.includes('profile') && !endpoint.includes('see-list-v2')) {
     const cached = apiResponseCache.get(cacheKey);
     if (cached) return cached;
+  }
+
+  // Skip dead mobile BFF loop while cooldown is active so H5 Web API answers immediately
+  if (Date.now() < officialBffBlockedUntil) {
+    return null;
   }
 
   let activeToken = userToken && !isTokenExpired(userToken) ? userToken : regionalVisitorTokens.get(region);
@@ -282,10 +290,11 @@ export async function makeOfficialRequest(
 
   const signKeyBytes = Buffer.from(SIGN_KEY_B64, 'base64');
   const startIdx = activeHostIdx;
+  const maxHosts = Math.min(3, HOST_POOL.length);
   let lastStatus = 0;
   let lastRaw = '';
 
-  for (let offset = 0; offset < HOST_POOL.length; offset++) {
+  for (let offset = 0; offset < maxHosts; offset++) {
     const hostIdx = (startIdx + offset) % HOST_POOL.length;
     const baseUrl = HOST_POOL[hostIdx];
     const url = new URL(`${baseUrl}${endpoint}`);
@@ -339,7 +348,7 @@ export async function makeOfficialRequest(
     try {
       const resp = await fetchWithTimeout(url.toString(), {
         method,
-        timeoutMs: 9000,
+        timeoutMs: 4200,
         headers,
         body: method === 'POST' || method === 'PUT' ? bodyString : undefined,
       });
@@ -381,7 +390,11 @@ export async function makeOfficialRequest(
     return makeOfficialRequest(method, endpoint, queryParams, bodyString, region, undefined, false);
   }
 
-  if (!lastRaw) return null;
+  if (!lastRaw) {
+    activeHostIdx = (startIdx + 1) % HOST_POOL.length;
+    officialBffBlockedUntil = Date.now() + 2 * 60 * 1000;
+    return null;
+  }
   try {
     const parsed = JSON.parse(lastRaw) as Record<string, unknown>;
     if (isCacheable && !lastRaw.includes('JWT token has expired') && !lastRaw.includes('Internal Server Error')) {
@@ -670,13 +683,19 @@ async function fetchH5PlayStreams(
   }
 }
 
-async function fetchNmbGuestToken(): Promise<string> {
-  const cached = h5GuestTokenCache.get('guest');
-  if (cached) return cached;
+async function fetchNmbGuestToken(forceRefresh = false): Promise<string> {
+  if (!forceRefresh) {
+    const cached = h5GuestTokenCache.get('guest');
+    if (cached && !isTokenExpired(cached)) return cached;
+  } else {
+    h5GuestTokenCache.delete('guest');
+  }
 
-  return dedupeInFlight('mb:h5:guest', async () => {
-    const again = h5GuestTokenCache.get('guest');
-    if (again) return again;
+  return dedupeInFlight(`mb:h5:guest:${forceRefresh ? 'refresh' : 'cached'}`, async () => {
+    if (!forceRefresh) {
+      const again = h5GuestTokenCache.get('guest');
+      if (again && !isTokenExpired(again)) return again;
+    }
 
     try {
       const res = await fetchWithTimeout(`${H5_API_BASE}/wefeed-h5api-bff/country-code`, {
@@ -697,6 +716,58 @@ async function fetchNmbGuestToken(): Promise<string> {
     }
     return '';
   });
+}
+
+async function makeH5Request(
+  method: 'GET' | 'POST',
+  pathAndQuery: string,
+  opts: {
+    bodyObj?: Record<string, unknown>;
+    region?: string;
+    auth?: boolean;
+    referer?: string;
+    timeoutMs?: number;
+  } = {},
+): Promise<Record<string, unknown> | null> {
+  const { bodyObj, region = 'IN', auth = false, referer, timeoutMs = 8000 } = opts;
+  const tz = REGION_TIMEZONES[region.toUpperCase()] ?? 'Asia/Kolkata';
+
+  const sendOnce = async (forceRefresh: boolean) => {
+    const token = auth ? await fetchNmbGuestToken(forceRefresh) : '';
+    const res = await fetchWithTimeout(`${H5_API_BASE}${pathAndQuery}`, {
+      method,
+      timeoutMs,
+      headers: {
+        Accept: 'application/json',
+        ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
+        'X-Client-Info': JSON.stringify({ timezone: tz }),
+        'X-Request-Lang': 'en',
+        'X-Vip-Restrict': '1',
+        'X-No-High-Risk-Restrict': '1',
+        Origin: NMB_SITE_ORIGIN,
+        Referer: referer ?? `${NMB_SITE_ORIGIN}/`,
+        'User-Agent': H5_UA,
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: method === 'POST' ? JSON.stringify(bodyObj ?? {}) : undefined,
+    });
+    const text = await res.text();
+    try {
+      return { status: res.status, json: JSON.parse(text) as Record<string, unknown>, text };
+    } catch {
+      return { status: res.status, json: null, text };
+    }
+  };
+
+  try {
+    let attempt = await sendOnce(false);
+    if (auth && (attempt.status === 400 || attempt.status === 401 || /invalid token|expired/i.test(attempt.text))) {
+      attempt = await sendOnce(true);
+    }
+    return attempt.json;
+  } catch {
+    return null;
+  }
 }
 
 async function fetchNmbPlayStreams(
@@ -764,7 +835,9 @@ async function fetchH5Captions(
 ): Promise<SubtitleItem[]> {
   if (!streamId || !detailPath) return [];
   const tz = REGION_TIMEZONES[region.toUpperCase()] ?? 'Asia/Kolkata';
-  const url = `${domain}/wefeed-h5api-bff/subject/caption?subjectId=${encodeURIComponent(subjectId)}&id=${encodeURIComponent(streamId)}&detailPath=${encodeURIComponent(detailPath)}`;
+  const targetBase = domain === NMB_SITE_ORIGIN ? H5_API_BASE : domain;
+  const token = targetBase === H5_API_BASE ? await fetchNmbGuestToken() : '';
+  const url = `${targetBase}/wefeed-h5api-bff/subject/caption?subjectId=${encodeURIComponent(subjectId)}&id=${encodeURIComponent(streamId)}&detailPath=${encodeURIComponent(detailPath)}`;
   try {
     const res = await fetchWithTimeout(url, {
       timeoutMs: 7000,
@@ -772,7 +845,10 @@ async function fetchH5Captions(
         Accept: 'application/json',
         'x-client-info': JSON.stringify({ timezone: tz }),
         Cookie: `uuid=${H5_UUID}`,
+        Origin: NMB_SITE_ORIGIN,
+        Referer: `${NMB_SITE_ORIGIN}/movies/${detailPath}?id=${encodeURIComponent(subjectId)}&type=/movie/detail&detailSe=&detailEp=&lang=en`,
         'User-Agent': H5_UA,
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
     });
     if (!res.ok) return [];
@@ -1009,6 +1085,31 @@ export async function getMovieBoxHomeFeed(categoryId = 0, page = 1, region = 'IN
     return aBanner - bBanner;
   });
 
+  if (sections.length === 0) {
+    const h5Home = await getMovieBoxH5HomeFeed(categoryId);
+    if (h5Home && h5Home.sections.length > 0) {
+      if (categoryId === 0) return h5Home;
+      const filterItem = (item: MovieSubject) => {
+        if (categoryId === 2) return !item.isTvShow;
+        if (categoryId === 3) return item.isTvShow;
+        if (categoryId === 8) return item.genres.some((g) => /animat|anime/i.test(g));
+        return true;
+      };
+      const filteredSections = h5Home.sections
+        .map((s) => ({ ...s, items: s.items.filter(filterItem) }))
+        .filter((s) => s.items.length > 0);
+      if (filteredSections.length > 0) {
+        return {
+          ...h5Home,
+          sections: filteredSections,
+          items: h5Home.items.filter(filterItem),
+          categoryId,
+        };
+      }
+      return h5Home;
+    }
+  }
+
   return {
     sections,
     items: flatItems,
@@ -1043,7 +1144,7 @@ export async function getMovieBoxSectionCatalog(params: {
     const list = ((d.items ?? d.list ?? d.subjectList ?? []) as Array<Record<string, unknown>>)
       .map(mapMovieBoxItem)
       .filter((x): x is MovieSubject => x !== null);
-    return { items: list, categories: [] };
+    if (list.length > 0) return { items: list, categories: [] };
   }
 
   if (deepLink.includes('/home/category') || deepLink.includes('categoryType=')) {
@@ -1059,7 +1160,7 @@ export async function getMovieBoxSectionCatalog(params: {
     const list = ((d.items ?? d.list ?? d.subjectList ?? []) as Array<Record<string, unknown>>)
       .map(mapMovieBoxItem)
       .filter((x): x is MovieSubject => x !== null);
-    return { items: list, categories: [] };
+    if (list.length > 0) return { items: list, categories: [] };
   }
 
   const res = await makeOfficialRequest(
@@ -1083,7 +1184,17 @@ export async function getMovieBoxSectionCatalog(params: {
     .map((c) => ({ name: cleanString(c.name || c.title), type: cleanString(c.type || c.categoryType) }))
     .filter((c) => c.name && c.type);
 
-  return { items: list, categories };
+  if (list.length > 0) return { items: list, categories };
+
+  // Fallback to H5 rank-list / home feed when mobile BFF is unavailable
+  const h5Rank = await makeH5Request('GET', '/wefeed-h5api-bff/subject/rank-list', { region });
+  const h5Lists = (h5Rank?.data as Array<Record<string, unknown>> | undefined) ?? [];
+  const h5ItemsRaw = h5Lists.flatMap((entry) => ((entry.items ?? entry.subjects ?? []) as Array<Record<string, unknown>>));
+  const h5Mapped = h5ItemsRaw.map(mapMovieBoxItem).filter((x): x is MovieSubject => x !== null);
+  if (h5Mapped.length > 0) return { items: h5Mapped, categories };
+
+  const h5Home = await getMovieBoxH5HomeFeed(0);
+  return { items: h5Home?.items ?? [], categories };
 }
 
 export async function searchMovieBox(query: string, page = 1, region = 'IN'): Promise<MovieSubject[]> {
@@ -1116,6 +1227,24 @@ export async function searchMovieBox(query: string, page = 1, region = 'IN'): Pr
       }
     }
   }
+
+  // Fallback to H5 Web BFF search (unblocked from cloud/Render IPs)
+  if (results.length === 0) {
+    const h5Search = await makeH5Request('POST', '/wefeed-h5api-bff/subject/search', {
+      bodyObj: { keyword: clean, page, perPage: 30 },
+      region,
+      auth: true,
+    });
+    const d = (h5Search?.data as Record<string, unknown> | undefined) ?? {};
+    const list = (d.items ?? d.list ?? d.subjects ?? []) as Array<Record<string, unknown>>;
+    for (const raw of list) {
+      const mapped = mapMovieBoxItem(raw);
+      if (mapped && !seen.has(mapped.id)) {
+        seen.add(mapped.id);
+        results.push(mapped);
+      }
+    }
+  }
   return results;
 }
 
@@ -1130,11 +1259,19 @@ export async function getMovieBoxSearchSuggestions(query: string, region = 'IN')
     );
     const d = (res?.data as Record<string, unknown> | undefined) ?? {};
     const list = (d.items ?? d.list ?? []) as Array<Record<string, unknown>>;
-    return list
+    const titles = list
       .map(mapMovieBoxItem)
       .filter((x): x is MovieSubject => x !== null)
       .map((x) => x.name)
       .slice(0, 10);
+    if (titles.length > 0) return titles;
+
+    const h5Sug = await makeH5Request('POST', '/wefeed-h5api-bff/subject/search-suggest', {
+      bodyObj: { keyword: query.trim(), perPage: 10 },
+      region,
+    });
+    const sugItems = ((h5Sug?.data as Record<string, unknown> | undefined)?.items as Array<Record<string, unknown>>) ?? [];
+    return sugItems.map((i) => cleanString(i.word ?? i.title)).filter(Boolean).slice(0, 10);
   }
 
   const trend = await makeOfficialRequest('POST', '/wefeed-mobile-bff/subject-api/trending/v2', {}, '{}', region);
@@ -1155,7 +1292,39 @@ export async function getMovieBoxSearchSuggestions(query: string, region = 'IN')
   );
   const rd = (rank?.data as Record<string, unknown> | undefined) ?? {};
   const rList = (rd.everyoneSearch ?? rd.hotSearch ?? rd.list ?? []) as Array<Record<string, unknown>>;
-  return rList.map((r) => cleanString(r.title ?? r.keyword ?? r.name)).filter(Boolean).slice(0, 10);
+  const rankTitles = rList.map((r) => cleanString(r.title ?? r.keyword ?? r.name)).filter(Boolean).slice(0, 10);
+  if (rankTitles.length > 0) return rankTitles;
+
+  const h5Rank = await makeH5Request('GET', '/wefeed-h5api-bff/subject/rank-list', { region });
+  const h5List = (h5Rank?.data as Array<Record<string, unknown>> | undefined) ?? [];
+  const h5Items = (h5List[0]?.items ?? h5List[0]?.subjects ?? []) as Array<Record<string, unknown>>;
+  return h5Items.map((i) => cleanString(i.title ?? i.name)).filter(Boolean).slice(0, 10);
+}
+
+async function fetchH5SubjectDetailRaw(
+  subjectId: string,
+  region: string,
+): Promise<{ subjectData: Record<string, unknown> | null; seasons: Array<Record<string, unknown>> }> {
+  const h5Res = await makeH5Request('GET', `/wefeed-h5api-bff/detail?subjectId=${encodeURIComponent(subjectId)}`, {
+    region,
+  });
+  const h5Data = (h5Res?.data as Record<string, unknown> | undefined) ?? null;
+  const subj = (h5Data?.subject as Record<string, unknown> | undefined) ?? null;
+  if (!subj) return { subjectData: null, seasons: [] };
+
+  const resource = (h5Data?.resource as Record<string, unknown> | undefined) ?? {};
+  const allH5Seasons = (resource.seasons as Array<Record<string, unknown>> | undefined) ?? [];
+  const tvSeasons = allH5Seasons.filter(
+    (s) => Number(s.se ?? 0) > 0 || Number(s.maxEp ?? 0) > 0 || cleanString(s.allEp) !== '',
+  );
+  const h5Stars = (h5Data?.stars as Array<Record<string, unknown>> | undefined) ?? [];
+
+  const mergedSubject: Record<string, unknown> = {
+    ...subj,
+    ...(h5Stars.length > 0 && !subj.staffList ? { staffList: h5Stars } : {}),
+    ...(tvSeasons.length > 0 && !subj.seasons ? { seasons: tvSeasons } : {}),
+  };
+  return { subjectData: mergedSubject, seasons: tvSeasons };
 }
 
 export async function getMovieBoxDetail(
@@ -1176,7 +1345,13 @@ export async function getMovieBoxDetail(
     ),
   ]);
 
-  const rawData = (detailRes?.data as Record<string, unknown> | undefined) ?? null;
+  let rawData = (detailRes?.data as Record<string, unknown> | undefined) ?? null;
+  let h5FallbackSeasons: Array<Record<string, unknown>> = [];
+  if (!rawData) {
+    const h5 = await fetchH5SubjectDetailRaw(subjectId, region);
+    rawData = h5.subjectData;
+    h5FallbackSeasons = h5.seasons;
+  }
   if (!rawData) return { detail: null, recommendations: [] };
 
   const mapped = mapMovieBoxItem(rawData);
@@ -1184,9 +1359,13 @@ export async function getMovieBoxDetail(
 
   // Parse seasons & episodes cleanly
   const sData = (seasonRes?.data as Record<string, unknown> | undefined) ?? {};
-  const rawSeasons = (sData.seasons ?? sData.seasonList ?? sData.list ?? rawData.seasons ?? []) as Array<
+  let rawSeasons = (sData.seasons ?? sData.seasonList ?? sData.list ?? rawData.seasons ?? h5FallbackSeasons ?? []) as Array<
     Record<string, unknown>
   >;
+  if (rawSeasons.length === 0 && mapped.isTvShow) {
+    const h5 = await fetchH5SubjectDetailRaw(subjectId, region);
+    if (h5.seasons.length > 0) rawSeasons = h5.seasons;
+  }
 
   const seasonList: SeasonInfo[] = [];
   for (const s of rawSeasons) {
@@ -1246,8 +1425,16 @@ export async function getMovieBoxDetail(
     }
   }
 
-  const recData = (recRes?.data as Record<string, unknown> | undefined) ?? {};
-  const recItems = ((recData.items ?? recData.list ?? []) as Array<Record<string, unknown>>)
+  let recData = (recRes?.data as Record<string, unknown> | undefined) ?? null;
+  if (!recData) {
+    const h5Rec = await makeH5Request(
+      'GET',
+      `/wefeed-h5api-bff/subject/detail-rec?subjectId=${encodeURIComponent(subjectId)}&page=1&perPage=15`,
+      { region },
+    );
+    recData = (h5Rec?.data as Record<string, unknown> | undefined) ?? {};
+  }
+  const recItems = (((recData?.items ?? recData?.list ?? []) as Array<Record<string, unknown>>))
     .map(mapMovieBoxItem)
     .filter((x): x is MovieSubject => x !== null)
     .slice(0, 15);
@@ -1325,16 +1512,26 @@ export async function getMovieBoxPlayInfo(
 ): Promise<PlayInfo> {
   const subjectId = rawId.replace(/^(moviebox_|mb_)/, '');
 
-  const detailRes = await makeOfficialRequest('GET', '/wefeed-mobile-bff/subject-api/get', { subjectId }, '', region);
-  const detailData = (detailRes?.data as Record<string, unknown> | undefined) ?? {};
+  const resolveSubjectMeta = async (id: string) => {
+    const official = await makeOfficialRequest('GET', '/wefeed-mobile-bff/subject-api/get', { subjectId: id }, '', region);
+    const officialData = (official?.data as Record<string, unknown> | undefined) ?? null;
+    if (officialData && extractDetailPath(officialData.detailUrl ?? officialData.detailPath)) {
+      return officialData;
+    }
+    const h5 = await fetchH5SubjectDetailRaw(id, region);
+    return h5.subjectData ?? officialData ?? {};
+  };
+
+  const detailData = await resolveSubjectMeta(subjectId);
   const title = cleanString(detailData.title ?? detailData.name ?? detailData.subjectName);
 
   const typeNum = Number(detailData.subjectType ?? detailData.type ?? 1);
+  const detailSeasons = (detailData.seasons as Array<Record<string, unknown>> | undefined) ?? [];
   const hasTvIndicators =
     Number(detailData.seNum ?? 0) > 0 ||
     detailData.episodeCount != null ||
     detailData.seasonCount != null ||
-    (Array.isArray(detailData.seasons) && detailData.seasons.length > 0);
+    detailSeasons.some((s) => Number(s.se ?? s.season ?? 0) > 0 || Number(s.maxEp ?? 0) > 0);
   const isMovie = typeNum === 1 && !hasTvIndicators;
 
   let allDetectors = (detailData.resourceDetectors as Array<Record<string, unknown>> | undefined) ?? [];
@@ -1365,8 +1562,7 @@ export async function getMovieBoxPlayInfo(
   // If switching dub/season to a different subjectId, fetch its detail metadata to get the exact H5 detailPath
   const targetDetailData =
     finalSubjectId !== subjectId
-      ? (((await makeOfficialRequest('GET', '/wefeed-mobile-bff/subject-api/get', { subjectId: finalSubjectId }, '', region))
-          ?.data as Record<string, unknown> | undefined) ?? detailData)
+      ? await resolveSubjectMeta(finalSubjectId)
       : detailData;
   const detailPath =
     extractDetailPath(targetDetailData.detailUrl ?? targetDetailData.detailPath) ||

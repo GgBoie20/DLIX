@@ -31,6 +31,8 @@ export const DetailModal: React.FC = () => {
   const [detail, setDetail] = useState<MovieSubject | null>(null);
   const [recommendations, setRecommendations] = useState<MovieSubject[]>([]);
   const [loading, setLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [reloadToken, setReloadToken] = useState(0);
   const [selectedSeason, setSelectedSeason] = useState(1);
   const [selectedResourceId, setSelectedResourceId] = useState<string | undefined>(undefined);
   const [episodeFilter, setEpisodeFilter] = useState('');
@@ -39,12 +41,14 @@ export const DetailModal: React.FC = () => {
     if (!selectedSubject) {
       setDetail(null);
       setRecommendations([]);
+      setDetailError(null);
       return;
     }
 
     const ac = new AbortController();
     setDetail(selectedSubject);
     setRecommendations([]);
+    setDetailError(null);
     setSelectedSeason(1);
     setSelectedResourceId(selectedSubject.resourceDetectors[0]?.resourceId);
     setEpisodeFilter('');
@@ -59,6 +63,7 @@ export const DetailModal: React.FC = () => {
           selectedSubject.name,
           ac.signal,
         );
+        if (ac.signal.aborted) return;
         if (res.detail) {
           setDetail(res.detail);
           const firstSeason = res.detail.seasonList[0]?.season ?? 1;
@@ -66,15 +71,35 @@ export const DetailModal: React.FC = () => {
           setSelectedResourceId((curr) => curr ?? res.detail?.resourceDetectors[0]?.resourceId);
         }
         setRecommendations(res.recommendations);
-      } catch {
-        // ignore abort
+      } catch (err) {
+        if (ac.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          return;
+        }
+        const rawMsg = err instanceof Error ? err.message : 'Unable to load episodes and sources';
+        const isStaticPagesWithoutApi =
+          !import.meta.env.VITE_API_BASE &&
+          typeof window !== 'undefined' &&
+          window.location.hostname.endsWith('github.io');
+        if (isStaticPagesWithoutApi) {
+          setDetailError(
+            'Backend API URL (VITE_API_BASE) is not configured for GitHub Pages. Set VITE_API_BASE in GitHub Actions Variables to your live backend server, or run DLIX locally with "npm start".',
+          );
+        } else if (/failed to fetch|networkerror|load failed|timed out|abort/i.test(rawMsg)) {
+          setDetailError(
+            `${rawMsg}. Check that the DLIX backend server is running (Render free tier can take ~30-50s to wake up) and tap Retry.`,
+          );
+        } else {
+          setDetailError(rawMsg);
+        }
       } finally {
-        setLoading(false);
+        if (!ac.signal.aborted) {
+          setLoading(false);
+        }
       }
     })();
 
     return () => ac.abort();
-  }, [selectedSubject, settings.activeProvider, settings.regionIso]);
+  }, [selectedSubject, settings.activeProvider, settings.regionIso, reloadToken]);
 
   useEffect(() => {
     if (!selectedSubject) return;
@@ -343,11 +368,30 @@ export const DetailModal: React.FC = () => {
               {loading && (activeSeasonInfo?.episodeList.length ?? 0) === 0 ? (
                 <div className="flex items-center gap-2 py-8 text-sm text-zinc-400">
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>Loading episodes...</span>
+                  <span>Loading episodes &amp; sources...</span>
+                </div>
+              ) : detailError ? (
+                <div className="glass-panel rounded-2xl border border-rose-500/30 bg-rose-950/20 p-6 text-center text-sm text-rose-200">
+                  <p className="font-semibold text-white">Couldn&apos;t load episodes or sources</p>
+                  <p className="mt-1.5 text-xs text-rose-200/85">{detailError}</p>
+                  <button
+                    type="button"
+                    onClick={() => setReloadToken((n) => n + 1)}
+                    className="accent-btn mt-4 rounded-xl px-4 py-2 text-xs font-bold text-white"
+                  >
+                    Retry
+                  </button>
                 </div>
               ) : filteredEpisodes.length === 0 ? (
                 <div className="glass-panel rounded-2xl p-6 text-center text-sm text-zinc-400">
-                  No episodes found for this season.
+                  <p>No episodes found for this season yet.</p>
+                  <button
+                    type="button"
+                    onClick={() => setReloadToken((n) => n + 1)}
+                    className="glass-pill mt-3 rounded-xl px-4 py-1.5 text-xs font-semibold text-zinc-200 hover:text-white"
+                  >
+                    Retry Fetch
+                  </button>
                 </div>
               ) : (
                 <div className="grid gap-3 sm:grid-cols-2">
