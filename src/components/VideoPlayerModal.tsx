@@ -7,6 +7,7 @@ export const VideoPlayerModal: React.FC = () => {
     playerSession,
     closePlayer,
     startPlayback,
+    switchProviderFromUnavailable,
     settings,
     updateSettings,
     saveHistoryProgress,
@@ -71,6 +72,9 @@ export const VideoPlayerModal: React.FC = () => {
       currentEpisode={playerSession.episode}
       providerDubs={playerSession.subject.resourceDetectors}
       activeResourceId={playerSession.resourceId}
+      activeProvider={playerSession.playInfo.provider ?? playerSession.subject.provider ?? settings.activeProvider}
+      unavailableReason={playerSession.playInfo.unavailableReason}
+      onSwitchProvider={switchProviderFromUnavailable}
       onSelectEpisode={(episode, episodeTitle) => {
         void startPlayback({
           subject: playerSession.subject,

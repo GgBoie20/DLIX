@@ -1,8 +1,18 @@
 import type HlsType from 'hls.js';
 import type shakaType from 'shaka-player';
-import type { StreamItem } from '@shared/types';
+import type { StreamItem, StructuredPlaybackError } from '../../shared/types';
 import { assetUrl } from './assets';
-import { detectCodecCapabilities, detectStreamVideoCodec, isStreamSupported } from './playerCapabilities';
+import { detectCodecCapabilities, detectStreamVideoCodec } from './playerCapabilities';
+import {
+  classifyHlsPlaybackError,
+  classifyNativeMediaError,
+  classifyShakaPlaybackError,
+  classifyStreamFormat,
+  selectPlaybackPlan,
+  shouldBlockPlayerFallback,
+} from './playbackErrors';
+
+export { classifyStreamFormat };
 
 export type ActiveEngineKind = 'shaka' | 'shaka-wasm' | 'hlsjs' | 'native';
 
@@ -37,7 +47,7 @@ export interface EngineCallbacks {
   onCurrentHeightChange: (height: number | null) => void;
   onAudioTracksChange: (tracks: AudioTrackOption[], activeId: string) => void;
   onBufferingChange: (buffering: boolean) => void;
-  onFatalError: (message: string) => void;
+  onFatalError: (message: string, details?: StructuredPlaybackError) => void;
 }
 
 export interface PlaybackHandle {
@@ -46,54 +56,6 @@ export interface PlaybackHandle {
   selectQuality: (levelId: number) => void;
   selectAudioTrack: (trackId: string) => void;
   destroy: () => Promise<void>;
-}
-
-export function classifyStreamFormat(stream: Pick<StreamItem, 'url' | 'format'>): 'dash' | 'hls' | 'mp4' {
-  const urlLower = stream.url.toLowerCase();
-  if (stream.format === 'dash' || urlLower.includes('.mpd')) return 'dash';
-  if (stream.format === 'hls' || urlLower.includes('.m3u8')) return 'hls';
-  if (stream.format === 'mp4' || urlLower.includes('.mp4')) return 'mp4';
-  // Proxy streams without an explicit extension default to HLS
-  return 'hls';
-}
-
-function formatHttpBlockMessage(status: number): string {
-  const kind = status === 427 ? 'Cloudflare relay IP' : 'cloud backend IP';
-  return `Upstream video CDN blocked this ${kind} (HTTP ${status}). Try switching Streaming Source to Castle, PikaShow, or AniFam in the top bar, or run DLIX locally with "npm start" and point Settings -> Backend API Host to your PC.`;
-}
-
-function formatShakaError(errObj: unknown, stream: StreamItem): string {
-  const rec = errObj as {
-    code?: number;
-    data?: unknown[];
-    detail?: { code?: number; data?: unknown[] };
-  };
-  const code = rec?.code ?? rec?.detail?.code;
-  const data = rec?.data ?? rec?.detail?.data;
-
-  const compat = isStreamSupported(stream);
-  if (!compat.supported && compat.reason) {
-    return `${compat.reason} Please select an H.264 stream instead.`;
-  }
-  if (
-    code === 1001 &&
-    Array.isArray(data) &&
-    (data[1] === 426 || data[1] === 427 || data[1] === 403 || data[1] === 429)
-  ) {
-    return formatHttpBlockMessage(Number(data[1]));
-  }
-  if (code === 4032 || code === 3016 || code === 3015) {
-    return `Stream codec or container is unsupported by this browser (Shaka error ${code}). Try another stream source or quality.`;
-  }
-  if (code && code >= 6000 && code < 7000) {
-    return `Authorized DRM license failed or expired (Shaka error ${code}).`;
-  }
-  if (code && code >= 1000 && code < 2000) {
-    return `Network error while loading stream (Shaka error ${code}). Check your connection or switch source.`;
-  }
-  return code
-    ? `Unable to play stream (Shaka error ${code}).`
-    : 'Unable to play stream.';
 }
 
 let shakaPolyfillsInstalled = false;
@@ -118,13 +80,14 @@ export async function initializePlaybackEngine(opts: {
     lowLatencyLive = false,
     callbacks,
   } = opts;
-  const format = classifyStreamFormat(stream);
   const caps = detectCodecCapabilities();
   const effectiveDrm = stream.drm ?? drmConfig;
   const hasDrm = Boolean(
     (effectiveDrm?.licenseServers && Object.keys(effectiveDrm.licenseServers).length > 0) ||
       (effectiveDrm?.clearKeys && Object.keys(effectiveDrm.clearKeys).length > 0),
   );
+  const plan = selectPlaybackPlan(stream, caps, hasDrm);
+  const format = plan.format;
 
   let disposed = false;
   let hasRenderedFrame = false;
@@ -135,7 +98,7 @@ export async function initializePlaybackEngine(opts: {
   let shakaListenerCleanup: (() => void) | null = null;
   let hevcUnregister: (() => void) | null = null;
   let hevcComputeDetach: (() => void) | null = null;
-  let activeEngine: ActiveEngineKind = 'native';
+  let activeEngine: ActiveEngineKind = plan.preferredEngine;
 
   const onPlayingFrame = () => {
     hasRenderedFrame = true;
@@ -179,13 +142,7 @@ export async function initializePlaybackEngine(opts: {
     callbacks.onLevelsChange([], -1, null);
     callbacks.onAudioTracksChange([], '');
 
-    // Avoid proxying MP4 unnecessarily through backend when no custom request headers are needed
-    const hasCustomHeaders = Boolean(stream.headers && Object.keys(stream.headers).length > 0);
-    const candidates =
-      format === 'mp4' && stream.rawUrl && !hasCustomHeaders && stream.rawUrl !== stream.url
-        ? [stream.rawUrl, stream.url]
-        : [stream.url];
-    let candidateIdx = 0;
+    const targetUrl = plan.targetUrl;
 
     const onLoadedMeta = () => {
       if (disposed) return;
@@ -208,44 +165,41 @@ export async function initializePlaybackEngine(opts: {
 
     const onError = () => {
       if (disposed) return;
-      if (candidateIdx + 1 < candidates.length) {
-        candidateIdx += 1;
-        video.src = candidates[candidateIdx];
-        return;
-      }
-      const compat = isStreamSupported(stream, caps);
-      if (!compat.supported && compat.reason) {
-        callbacks.onFatalError(`${compat.reason} Please select an H.264 stream instead.`);
-        return;
-      }
-
-      const failedUrl = candidates[candidateIdx] || stream.url;
+      const mediaErrorCode = video.error?.code;
       void (async () => {
         const timer = window.setTimeout(() => diagController.abort(), 2500);
+        let probeStatus: number | undefined;
+        let probeTimedOut = false;
+        let probeCorsOrNetwork = false;
         try {
-          const probe = await fetch(failedUrl, {
+          const probe = await fetch(targetUrl, {
             method: 'GET',
             headers: { Range: 'bytes=0-0' },
             signal: diagController.signal,
           });
           await probe.body?.cancel().catch(() => {});
-          if (disposed) return;
-          if (probe.status === 426 || probe.status === 427 || probe.status === 403 || probe.status === 429) {
-            callbacks.onFatalError(formatHttpBlockMessage(probe.status));
-            return;
+          const upstreamHdr = Number(probe.headers.get('x-dlix-upstream-status'));
+          probeStatus = Number.isFinite(upstreamHdr) && upstreamHdr >= 400 ? upstreamHdr : probe.status;
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            probeTimedOut = true;
+          } else {
+            probeCorsOrNetwork = true;
           }
-          if (probe.status >= 500) {
-            callbacks.onFatalError(`Video proxy returned HTTP ${probe.status}. Retry or switch streaming source.`);
-            return;
-          }
-        } catch {
-          // ignore diagnostic timeout/abort
         } finally {
           window.clearTimeout(timer);
         }
-        if (!disposed) {
-          callbacks.onFatalError('Stream format is unsupported or unavailable in this browser. Try another quality.');
-        }
+
+        if (disposed) return;
+        const structured = classifyNativeMediaError({
+          mediaErrorCode,
+          probeStatus: probeStatus && probeStatus >= 400 ? probeStatus : undefined,
+          probeTimedOut,
+          probeCorsOrNetwork,
+          stream: { ...stream, playbackMode: plan.playbackMode },
+          caps,
+        });
+        callbacks.onFatalError(structured.message, structured);
       })();
     };
 
@@ -261,7 +215,7 @@ export async function initializePlaybackEngine(opts: {
       video.load();
     };
 
-    video.src = candidates[0];
+    video.src = targetUrl;
   };
 
   const startHlsJsFallback = async (): Promise<boolean> => {
@@ -340,25 +294,61 @@ export async function initializePlaybackEngine(opts: {
       callbacks.onAudioTracksChange(tracks, String(hls.audioTrack));
     });
 
+    let hlsNetworkRetries = 0;
+    let hlsMediaRetries = 0;
+
     hls.on(Hls.Events.ERROR, (_evt, data) => {
       if (disposed || !data.fatal) return;
-      if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-        hls.startLoad();
-      } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-        hls.recoverMediaError();
-      } else {
-        callbacks.onFatalError('HLS playback failed. Try switching server or quality.');
+      const classified = classifyHlsPlaybackError(data, {
+        ...stream,
+        playbackMode: plan.playbackMode,
+      });
+
+      if (shouldBlockPlayerFallback(classified.category)) {
+        hls.destroy();
+        if (hlsInstance === hls) hlsInstance = null;
+        callbacks.onFatalError(classified.message, classified);
+        return;
       }
+
+      if (data.type === Hls.ErrorTypes.NETWORK_ERROR && hlsNetworkRetries < 2) {
+        hlsNetworkRetries += 1;
+        hls.startLoad();
+        return;
+      }
+
+      if (data.type === Hls.ErrorTypes.MEDIA_ERROR && hlsMediaRetries < 1) {
+        hlsMediaRetries += 1;
+        hls.recoverMediaError();
+        return;
+      }
+
+      hls.destroy();
+      if (hlsInstance === hls) hlsInstance = null;
+      callbacks.onFatalError(classified.message, classified);
     });
 
-    hls.loadSource(stream.url);
+    hls.loadSource(plan.targetUrl);
     hls.attachMedia(video);
     return true;
   };
 
-  if (format === 'mp4' && !hasDrm) {
+  if (plan.precheckError) {
+    callbacks.onEngineChange(plan.preferredEngine);
+    callbacks.onBufferingChange(false);
+    callbacks.onFatalError(plan.precheckError.message, plan.precheckError);
+    return {
+      engine: activeEngine,
+      setAutoQuality: () => {},
+      selectQuality: () => {},
+      selectAudioTrack: () => {},
+      destroy: destroyAll,
+    };
+  }
+
+  if (plan.preferredEngine === 'native' && format === 'mp4') {
     startNativeFallback();
-  } else if (caps.mse) {
+  } else if (plan.preferredEngine === 'shaka' && caps.mse) {
     // Primary engine: Google Shaka Player for MPEG-DASH (.mpd), HLS (.m3u8), and authorized DRM streams
     try {
       const { default: shaka } = await import('shaka-player');
@@ -447,7 +437,16 @@ export async function initializePlaybackEngine(opts: {
           bufferingGoal: hevcPluginRecommendedConfig ? 30 : lowLatencyLive ? 12 : 30,
           rebufferingGoal: lowLatencyLive ? 1 : 2,
           retryParameters: {
-            maxAttempts: 3,
+            maxAttempts: 2,
+            baseDelay: 400,
+            backoffFactor: 1.5,
+          },
+        },
+        manifest: {
+          retryParameters: {
+            maxAttempts: 2,
+            baseDelay: 400,
+            backoffFactor: 1.5,
           },
         },
       });
@@ -531,6 +530,14 @@ export async function initializePlaybackEngine(opts: {
 
       const fallbackToHlsJsFromShaka = async (errObj: unknown) => {
         if (disposed || fallingBack) return;
+        const structured = classifyShakaPlaybackError(errObj, {
+          ...stream,
+          playbackMode: plan.playbackMode,
+        }, caps);
+        if (shouldBlockPlayerFallback(structured.category) || !plan.allowHlsJsFallback) {
+          callbacks.onFatalError(structured.message, structured);
+          return;
+        }
         fallingBack = true;
         if (shakaListenerCleanup) {
           shakaListenerCleanup();
@@ -543,18 +550,22 @@ export async function initializePlaybackEngine(opts: {
         const ok = await startHlsJsFallback();
         if (!ok && !disposed) {
           if (caps.nativeHls) startNativeFallback();
-          else callbacks.onFatalError(formatShakaError(errObj, stream));
+          else callbacks.onFatalError(structured.message, structured);
         }
       };
 
       const onError = (evt: unknown) => {
         if (disposed) return;
-        // If Shaka fails on an HLS stream (e.g. MPEG-TS segments without mux.js) before playback starts, fallback cleanly to hls.js
-        if (format === 'hls' && !hasDrm && !hasRenderedFrame) {
+        const structured = classifyShakaPlaybackError(evt, {
+          ...stream,
+          playbackMode: plan.playbackMode,
+        }, caps);
+        // Only fall back from Shaka to hls.js for HLS container/parser compatibility, never after confirmed HTTP/CORS/DRM rejection
+        if (plan.allowHlsJsFallback && !hasRenderedFrame && !shouldBlockPlayerFallback(structured.category)) {
           void fallbackToHlsJsFromShaka(evt);
           return;
         }
-        callbacks.onFatalError(formatShakaError(evt, stream));
+        callbacks.onFatalError(structured.message, structured);
       };
 
       player.addEventListener('adaptation', onAdaptation);
@@ -569,7 +580,7 @@ export async function initializePlaybackEngine(opts: {
       };
 
       const mimeType = format === 'dash' ? 'application/dash+xml' : 'application/x-mpegURL';
-      await player.load(stream.url, startTimeSec > 2 ? startTimeSec : null, mimeType);
+      await player.load(plan.targetUrl, startTimeSec > 2 ? startTimeSec : null, mimeType);
       if (disposed || fallingBack) {
         if (disposed && shakaPlayer) {
           await shakaPlayer.destroy().catch(() => {});
@@ -617,24 +628,46 @@ export async function initializePlaybackEngine(opts: {
         shakaPlayer = null;
       }
 
-      if (format === 'hls' && !hasDrm) {
+      const structured = classifyShakaPlaybackError(err, {
+        ...stream,
+        playbackMode: plan.playbackMode,
+      }, caps);
+      if (plan.allowHlsJsFallback && !shouldBlockPlayerFallback(structured.category)) {
         const hlsOk = await startHlsJsFallback();
         if (!hlsOk) {
           if (caps.nativeHls) startNativeFallback();
-          else callbacks.onFatalError(formatShakaError(err, stream));
+          else callbacks.onFatalError(structured.message, structured);
         }
       } else {
-        callbacks.onFatalError(formatShakaError(err, stream));
+        callbacks.onFatalError(structured.message, structured);
       }
     }
   } else if (format === 'hls') {
     const hlsOk = await startHlsJsFallback();
     if (!hlsOk) {
       if (caps.nativeHls) startNativeFallback();
-      else callbacks.onFatalError('HLS playback is not supported on this device.');
+      else {
+        const err = {
+          category: 'unsupported_codec' as const,
+          title: 'HLS Playback Unsupported',
+          message: 'HLS playback is not supported on this browser.',
+          provider: stream.provider,
+          retryable: false,
+          suggestSwitchProvider: true,
+        };
+        callbacks.onFatalError(err.message, err);
+      }
     }
   } else {
-    callbacks.onFatalError('MediaSource Extensions (MSE) are not supported in this browser for DASH playback.');
+    const err = {
+      category: 'unsupported_codec' as const,
+      title: 'MSE Unsupported for DASH',
+      message: 'MediaSource Extensions (MSE) are not supported in this browser for DASH playback.',
+      provider: stream.provider,
+      retryable: false,
+      suggestSwitchProvider: true,
+    };
+    callbacks.onFatalError(err.message, err);
   }
 
   return {

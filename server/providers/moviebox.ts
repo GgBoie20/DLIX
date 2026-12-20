@@ -15,7 +15,8 @@ import type {
 import { getOptimalImageUrl, safeHexColor } from '../../shared/image.js';
 import { TtlLruCache, dedupeInFlight } from '../utils/cache.js';
 import { cleanString, fetchText, fetchWithTimeout } from '../utils/http.js';
-import { buildStreamProxyUrl, parseCookieHeaderToHeaders } from '../utils/proxy.js';
+import { buildStreamProxyUrl, parseCookieHeaderToHeaders, parseSignedUrlExpiry } from '../utils/proxy.js';
+import { annotateProviderPlayInfo } from '../utils/playbackResolver.js';
 import { deduplicateSubtitles, fetchOpenSubtitleFallback } from '../utils/subtitles.js';
 
 // H5 Web API constants (delivers direct 4K/1080p/720p/480p H.264 MP4 streams!)
@@ -213,16 +214,21 @@ export async function makeOfficialRequest(
   allowTokenRetry = true,
 ): Promise<Record<string, unknown> | null> {
   const region = (targetRegion || 'IN').toUpperCase();
+  const isSignedPlaybackEndpoint =
+    endpoint.includes('play') ||
+    endpoint.includes('stream') ||
+    endpoint.includes('download') ||
+    endpoint.includes('ugc/video');
   const isCacheable =
-    method === 'GET' ||
-    endpoint.includes('/subject-api/get') ||
-    endpoint.includes('/subject-api/trending') ||
-    endpoint.includes('/subject-api/top-rec') ||
-    endpoint.includes('/subject-api/search') ||
-    endpoint.includes('/subject-api/search-rank') ||
-    endpoint.includes('/subject-api/season-info') ||
-    endpoint.includes('/subject-api/play-info') ||
-    endpoint.includes('/subject-api/get-ext-captions');
+    !isSignedPlaybackEndpoint &&
+    (method === 'GET' ||
+      endpoint.includes('/subject-api/get') ||
+      endpoint.includes('/subject-api/trending') ||
+      endpoint.includes('/subject-api/top-rec') ||
+      endpoint.includes('/subject-api/search') ||
+      endpoint.includes('/subject-api/search-rank') ||
+      endpoint.includes('/subject-api/season-info') ||
+      endpoint.includes('/subject-api/get-ext-captions'));
 
   const sortedCacheQs = Object.entries(queryParams)
     .sort(([a], [b]) => a.localeCompare(b))
@@ -1885,6 +1891,10 @@ export async function getMovieBoxPlayInfo(
       cookie: h5Hdrs ? '' : cookieStr,
       headers: hdrs,
       format,
+      provider: 'moviebox',
+      playbackMode: 'proxied',
+      requiresCustomHeaders: true,
+      expiresAt: parseSignedUrlExpiry(rawUrl, hdrs),
     });
   }
 
@@ -2020,9 +2030,10 @@ export async function getMovieBoxPlayInfo(
     }
   }
 
-  return {
+  return annotateProviderPlayInfo('moviebox', {
     streamList,
     subTitleList: deduplicateSubtitles(collectedSubs),
     resolvedTitle: title,
-  };
+    provider: 'moviebox',
+  });
 }

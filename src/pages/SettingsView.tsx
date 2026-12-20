@@ -6,7 +6,6 @@ import {
   Layers,
   Loader2,
   Palette,
-  Radio,
   Server,
   Sliders,
   Sparkles,
@@ -21,12 +20,7 @@ import {
 import {
   clearClientApiCache,
   getApiBase,
-  getDefaultApiBase,
-  getStreamRelayBase,
-  setApiBaseOverride,
-  setStreamRelayBase,
   testBackendHealth,
-  testStreamRelayHealth,
 } from '../lib/api';
 import { assetUrl } from '../lib/assets';
 
@@ -52,51 +46,22 @@ export const SettingsView: React.FC = () => {
   const { settings, updateSettings, switchProvider } = useApp();
   const [cacheNotice, setCacheNotice] = useState(false);
 
-  const defaultApiBase = getDefaultApiBase();
-  const [apiHostInput, setApiHostInput] = useState(() => getApiBase());
-  const [relayInput, setRelayInput] = useState(() => getStreamRelayBase());
-  const [proxySavedMsg, setProxySavedMsg] = useState<string | null>(null);
+  const activeApiBase = getApiBase();
   const [apiTestStatus, setApiTestStatus] = useState<{
     testing: boolean;
     ok?: boolean;
     text?: string;
   }>({ testing: false });
-  const [relayTestStatus, setRelayTestStatus] = useState<{
-    testing: boolean;
-    ok?: boolean;
-    text?: string;
-  }>({ testing: false });
-
-  const handleSaveProxyHosts = (nextApi = apiHostInput, nextRelay = relayInput) => {
-    const appliedApi = setApiBaseOverride(nextApi);
-    const appliedRelay = setStreamRelayBase(nextRelay);
-    setApiHostInput(appliedApi);
-    setRelayInput(appliedRelay);
-    setProxySavedMsg('Saved & cache cleared — applies to next stream/search!');
-    window.setTimeout(() => setProxySavedMsg(null), 3000);
-  };
 
   const handleTestApi = async () => {
     setApiTestStatus({ testing: true });
-    const res = await testBackendHealth(apiHostInput);
+    const res = await testBackendHealth();
     setApiTestStatus({
       testing: false,
       ok: res.ok,
       text: res.ok
         ? `Online (${res.latencyMs}ms${res.service ? ` • ${res.service}` : ''})`
         : `Offline (${res.error || `HTTP ${res.status}`})`,
-    });
-  };
-
-  const handleTestRelay = async () => {
-    setRelayTestStatus({ testing: true });
-    const res = await testStreamRelayHealth(relayInput);
-    setRelayTestStatus({
-      testing: false,
-      ok: res.ok,
-      text: res.ok
-        ? `Relay Ready (${res.latencyMs}ms)`
-        : `Relay Failed (${res.error || `HTTP ${res.status}`})`,
     });
   };
 
@@ -268,142 +233,49 @@ export const SettingsView: React.FC = () => {
         </div>
       </section>
 
-      {/* Backend Server & Stream Relay Proxy (Runtime BFF Configuration) */}
-      <section className="glass-panel space-y-5 rounded-3xl p-5 sm:p-6">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+      {/* Cloud Backend Status */}
+      <section className="glass-panel space-y-4 rounded-3xl p-5 sm:p-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <div className="flex items-center gap-2 font-display text-base font-bold text-white">
               <Server className="h-4 w-4" style={{ color: 'var(--accent-secondary)' }} />
-              <span>Backend Server &amp; Stream Relay</span>
+              <span>Cloud Streaming Backend</span>
             </div>
             <p className="mt-1 text-xs text-zinc-400">
-              Override the backend API host or attach a Cloudflare Worker relay to bypass cloud HTTP 426 CDN blocks on MovieBox without rebuilding.
+              DLIX connects directly to its cloud Node.js backend for API resolution and proxy streaming.
             </p>
           </div>
-          {proxySavedMsg && (
-            <span className="rounded-xl bg-emerald-500/15 px-3 py-1 text-xs font-semibold text-emerald-300 ring-1 ring-emerald-500/30">
-              {proxySavedMsg}
-            </span>
-          )}
-        </div>
-
-        <div className="grid gap-5 md:grid-cols-2">
-          <div className="space-y-2.5">
-            <label className="flex items-center gap-1.5 text-xs font-semibold text-zinc-300">
-              <Activity className="h-3.5 w-3.5 text-zinc-400" />
-              <span>Backend API Host URL</span>
-            </label>
-            <input
-              type="url"
-              value={apiHostInput}
-              onChange={(e) => setApiHostInput(e.target.value)}
-              placeholder={defaultApiBase || 'http://127.0.0.1:3001 (or Render URL)'}
-              className="glass-pill w-full rounded-xl bg-[#0e101a] px-3.5 py-2 text-xs font-medium text-white placeholder:text-zinc-500 focus:outline-none focus:ring-1 focus:ring-white/25"
-            />
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setApiHostInput(defaultApiBase);
-                  handleSaveProxyHosts(defaultApiBase, relayInput);
-                }}
-                className="glass-pill rounded-xl px-3 py-1.5 text-[11px] font-semibold text-zinc-200 hover:bg-white/15"
-              >
-                {defaultApiBase ? 'Build Default' : 'Same Origin'}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const localUrl = 'http://127.0.0.1:3001';
-                  setApiHostInput(localUrl);
-                  handleSaveProxyHosts(localUrl, relayInput);
-                }}
-                className="glass-pill rounded-xl px-3 py-1.5 text-[11px] font-semibold text-amber-300 hover:bg-white/15"
-              >
-                Local (:3001)
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleTestApi()}
-                disabled={apiTestStatus.testing}
-                className="glass-pill flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-white/15 disabled:opacity-50"
-              >
-                {apiTestStatus.testing && <Loader2 className="h-3 w-3 animate-spin" />}
-                <span>Test Ping</span>
-              </button>
-            </div>
-            {apiTestStatus.text && (
-              <div
-                className={`text-[11px] font-semibold ${
-                  apiTestStatus.ok ? 'text-emerald-400' : 'text-rose-400'
-                }`}
-              >
-                {apiTestStatus.text}
-              </div>
-            )}
-          </div>
-
-          <div className="space-y-2.5">
-            <label className="flex items-center gap-1.5 text-xs font-semibold text-zinc-300">
-              <Radio className="h-3.5 w-3.5 text-zinc-400" />
-              <span>Cloudflare Stream Relay URL (MovieBox 426 Bypass)</span>
-            </label>
-            <input
-              type="url"
-              value={relayInput}
-              onChange={(e) => setRelayInput(e.target.value)}
-              placeholder="https://dlix-relay.<subdomain>.workers.dev"
-              className="glass-pill w-full rounded-xl bg-[#0e101a] px-3.5 py-2 text-xs font-medium text-white placeholder:text-zinc-500 focus:outline-none focus:ring-1 focus:ring-white/25"
-            />
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setRelayInput('');
-                  handleSaveProxyHosts(apiHostInput, '');
-                }}
-                className="glass-pill rounded-xl px-3 py-1.5 text-[11px] font-semibold text-zinc-300 hover:bg-white/15"
-              >
-                Clear Relay
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleTestRelay()}
-                disabled={relayTestStatus.testing || !relayInput.trim()}
-                className="glass-pill flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-white/15 disabled:opacity-50"
-              >
-                {relayTestStatus.testing && <Loader2 className="h-3 w-3 animate-spin" />}
-                <span>Test Relay</span>
-              </button>
-            </div>
-            {relayTestStatus.text && (
-              <div
-                className={`text-[11px] font-semibold ${
-                  relayTestStatus.ok ? 'text-emerald-400' : 'text-rose-400'
-                }`}
-              >
-                {relayTestStatus.text}
-              </div>
-            )}
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-          <span className="text-[11px] text-zinc-400">
-            Active API: <code className="text-zinc-200">{getApiBase() || (typeof window !== 'undefined' ? window.location.origin : '')}</code>
-            {getStreamRelayBase() ? (
-              <>
-                {' '}• Relay: <code className="text-emerald-300">{getStreamRelayBase()}</code>
-              </>
-            ) : null}
-          </span>
           <button
             type="button"
-            onClick={() => handleSaveProxyHosts()}
-            className="accent-btn rounded-xl px-5 py-2 text-xs font-bold text-white"
+            onClick={() => void handleTestApi()}
+            disabled={apiTestStatus.testing}
+            className="glass-pill flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white hover:bg-white/15 disabled:opacity-50"
           >
-            Save &amp; Apply Proxy Settings
+            {apiTestStatus.testing ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Activity className="h-3.5 w-3.5" />
+            )}
+            <span>Test Cloud Health</span>
           </button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/10 bg-black/25 px-4 py-3 text-xs">
+          <span className="text-zinc-400">
+            Endpoint:{' '}
+            <code className="text-zinc-100">
+              {activeApiBase || (typeof window !== 'undefined' ? window.location.origin : 'Same Origin')}
+            </code>
+          </span>
+          {apiTestStatus.text && (
+            <span
+              className={`font-semibold ${
+                apiTestStatus.ok ? 'text-emerald-400' : 'text-rose-400'
+              }`}
+            >
+              {apiTestStatus.text}
+            </span>
+          )}
         </div>
       </section>
 

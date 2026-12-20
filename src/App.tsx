@@ -41,6 +41,8 @@ const AppShell: React.FC = () => {
     resolvingLabel,
     playerResolveError,
     clearPlayerError,
+    switchProviderFromUnavailable,
+    settings,
     playerSession,
     musicTrack,
   } = useApp();
@@ -103,16 +105,52 @@ const AppShell: React.FC = () => {
 
       {/* Non-blocking Stream Error Banner */}
       {playerResolveError && (
-        <div className="fixed bottom-24 left-1/2 z-50 w-full max-w-md -translate-x-1/2 px-4 md:bottom-8">
-          <div className="glass-panel-strong flex items-center justify-between gap-3 rounded-2xl border-rose-500/40 px-4 py-3 text-sm text-white shadow-2xl">
-            <span className="text-xs text-rose-200 sm:text-sm">{playerResolveError}</span>
-            <button
-              type="button"
-              onClick={clearPlayerError}
-              className="rounded-lg p-1 text-zinc-400 hover:text-white"
-            >
-              <X className="h-4 w-4" />
-            </button>
+        <div className="fixed bottom-24 left-1/2 z-50 w-full max-w-lg -translate-x-1/2 px-4 md:bottom-8">
+          <div className="glass-panel-strong space-y-2.5 rounded-2xl border-rose-500/40 px-4 py-3.5 text-sm text-white shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-2 font-display text-xs font-bold text-white sm:text-sm">
+                  <span>{playerResolveError.title}</span>
+                  {playerResolveError.httpStatus && (
+                    <span className="rounded-full bg-rose-500/20 px-2 py-0.5 text-[10px] font-semibold text-rose-200">
+                      HTTP {playerResolveError.httpStatus}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs leading-relaxed text-rose-200">{playerResolveError.message}</p>
+              </div>
+              <button
+                type="button"
+                onClick={clearPlayerError}
+                className="rounded-lg p-1 text-zinc-400 hover:text-white"
+                aria-label="Dismiss playback notice"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            {playerResolveError.suggestSwitchProvider && (
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <span className="text-[11px] font-medium text-zinc-400">Switch source:</span>
+                {(
+                  [
+                    { id: 'castle', label: 'Castle' },
+                    { id: 'pikashow', label: 'PikaShow' },
+                    { id: 'anifam', label: 'AniFam' },
+                  ] as const
+                )
+                  .filter((opt) => opt.id !== (playerResolveError.provider ?? settings.activeProvider))
+                  .map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => switchProviderFromUnavailable(opt.id)}
+                      className="rounded-full border border-white/15 bg-white/10 px-3 py-1 text-[11px] font-semibold text-white transition hover:bg-white/20"
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+              </div>
+            )}
           </div>
         </div>
       )}

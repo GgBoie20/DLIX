@@ -1,5 +1,33 @@
 export type ProviderId = 'moviebox' | 'castle' | 'pikashow' | 'anifam' | 'mxplayer' | 'music';
 
+export type PlaybackProviderId = ProviderId | 'tmdb' | 'livetv';
+
+export type PlaybackMode = 'direct' | 'proxied';
+
+export type PlaybackErrorCategory =
+  | 'provider_access_restricted'
+  | 'expired_signed_url'
+  | 'auth_failed'
+  | 'cors_restricted'
+  | 'drm_failed'
+  | 'unsupported_codec'
+  | 'network_timeout'
+  | 'rate_limited'
+  | 'invalid_manifest'
+  | 'backend_unavailable'
+  | 'unknown';
+
+export interface StructuredPlaybackError {
+  category: PlaybackErrorCategory;
+  title: string;
+  message: string;
+  provider?: PlaybackProviderId;
+  httpStatus?: number;
+  retryable?: boolean;
+  suggestSwitchProvider?: boolean;
+  technicalDetail?: string;
+}
+
 export interface CastMember {
   name: string;
   role: string;
@@ -55,6 +83,10 @@ export interface StreamItem {
   cookie?: string;
   headers?: Record<string, string>;
   format?: 'hls' | 'dash' | 'mp4';
+  playbackMode?: PlaybackMode;
+  provider?: PlaybackProviderId;
+  requiresCustomHeaders?: boolean;
+  expiresAt?: number;
   drm?: {
     licenseServers?: Record<string, string>;
     clearKeys?: Record<string, string>;
@@ -78,6 +110,9 @@ export interface PlayInfo {
   skipOutroStartSec?: number | null;
   skipOutroEndSec?: number | null;
   resolvedTitle?: string;
+  provider?: PlaybackProviderId;
+  availability?: 'playable' | 'unavailable';
+  unavailableReason?: StructuredPlaybackError;
 }
 
 export interface CategorySection {

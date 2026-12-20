@@ -8,6 +8,7 @@ import type {
   OttPlatform,
   PlayInfo,
   ProviderId,
+  StructuredPlaybackError,
   WatchHistoryItem,
 } from '@shared/types';
 import { clearClientApiCache, fetchPlayInfo, resolveMusicStream } from '../lib/api';
@@ -99,8 +100,9 @@ interface AppContextValue {
   playerSession: PlayerSession | null;
   isResolvingPlayer: boolean;
   resolvingLabel: string;
-  playerResolveError: string | null;
+  playerResolveError: StructuredPlaybackError | null;
   clearPlayerError: () => void;
+  switchProviderFromUnavailable: (provider: ProviderId) => void;
   startPlayback: (opts: {
     subject: MovieSubject;
     season?: number;
@@ -165,7 +167,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [playerSession, setPlayerSession] = useState<PlayerSession | null>(null);
   const [isResolvingPlayer, setIsResolvingPlayer] = useState(false);
   const [resolvingLabel, setResolvingLabel] = useState('');
-  const [playerResolveError, setPlayerResolveError] = useState<string | null>(null);
+  const [playerResolveError, setPlayerResolveError] = useState<StructuredPlaybackError | null>(null);
   const resolveAbortRef = useRef<AbortController | null>(null);
 
   const [watchlist, setWatchlist] = useState<MovieSubject[]>(() =>
@@ -329,8 +331,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           signal: ac.signal,
         });
 
-        if (!info.streamList.length) {
-          throw new Error('No playable stream sources returned for this title or episode.');
+        if (info.availability === 'unavailable' || !info.streamList.length) {
+          setPlayerResolveError(
+            info.unavailableReason ?? {
+              category: 'provider_access_restricted',
+              title: 'Playback Unavailable',
+              message: 'No playable stream sources returned for this title or episode.',
+              provider: info.provider ?? subject.provider ?? settings.activeProvider,
+              retryable: true,
+              suggestSwitchProvider: true,
+            },
+          );
+          return;
         }
 
         const startPositionSec = resumeIfSaved ? getSavedPositionSec(subject.id, season, episode) : 0;
@@ -345,9 +357,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
       } catch (err) {
         if ((err as Error).name !== 'AbortError') {
-          setPlayerResolveError(
-            err instanceof Error ? err.message : 'Unable to resolve stream. Try another server or provider.',
-          );
+          setPlayerResolveError({
+            category: 'backend_unavailable',
+            title: 'Stream Resolution Error',
+            message:
+              err instanceof Error ? err.message : 'Unable to resolve stream. Try another server or provider.',
+            provider: subject.provider ?? settings.activeProvider,
+            retryable: true,
+            suggestSwitchProvider: true,
+          });
         }
       } finally {
         setIsResolvingPlayer(false);
@@ -363,6 +381,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const clearPlayerError = useCallback(() => {
     setPlayerResolveError(null);
   }, []);
+
+  const switchProviderFromUnavailable = useCallback(
+    (nextProvider: ProviderId) => {
+      setPlayerSession(null);
+      setPlayerResolveError(null);
+      setSelectedSubject(null);
+      switchProvider(nextProvider);
+    },
+    [switchProvider],
+  );
 
   // ==================== GLOBAL MUSIC AUDIO ENGINE ====================
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -517,6 +545,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         resolvingLabel,
         playerResolveError,
         clearPlayerError,
+        switchProviderFromUnavailable,
         startPlayback,
         closePlayer,
         watchlist,

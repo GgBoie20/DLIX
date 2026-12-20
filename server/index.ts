@@ -6,12 +6,13 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { MovieSubject, MusicSource, PlayInfo, ProviderId, UnifiedChannel } from '../shared/types.js';
 import {
-  filterReachableStreams,
+  EXPOSED_PROXY_HEADERS,
   handleDashPathProxy,
   handleImageProxy,
   handleStreamProxy,
   handleSubtitleProxy,
 } from './utils/proxy.js';
+import { resolvePlayWithProviderFallback } from './utils/playbackResolver.js';
 import {
   CASTLE_OTT_PLATFORMS,
   MOVIEBOX_OTT_PLATFORMS,
@@ -71,7 +72,12 @@ import {
 const app = express();
 const PORT = Number(process.env.PORT || 3001);
 
-app.use(cors());
+app.use(
+  cors({
+    origin: '*',
+    exposedHeaders: EXPOSED_PROXY_HEADERS.split(',').map((h) => h.trim()),
+  }),
+);
 app.use(compression());
 app.use(express.json({ limit: '1mb' }));
 
@@ -488,23 +494,27 @@ async function findPlayableCandidatesAcrossProviders(
   for (const q of queries) {
     const settled = await Promise.all(
       orderedProviders.map(async (prov, idx) => {
-        const list = await searchByProvider(prov, q, region);
-        if (list.length === 0) return null;
-        let best = list[0];
-        let bestScore = scoreTitleCandidate(best.name, targetNorm);
-        for (const item of list.slice(1, 8)) {
-          const s = scoreTitleCandidate(item.name, targetNorm);
-          if (s > bestScore) {
-            best = item;
-            bestScore = s;
+        try {
+          const list = await searchByProvider(prov, q, region);
+          if (list.length === 0) return null;
+          let best = list[0];
+          let bestScore = scoreTitleCandidate(best.name, targetNorm);
+          for (const item of list.slice(1, 8)) {
+            const s = scoreTitleCandidate(item.name, targetNorm);
+            if (s > bestScore) {
+              best = item;
+              bestScore = s;
+            }
           }
+          return {
+            id: best.id,
+            provider: detectSubjectProvider(best.id, prov),
+            subject: best,
+            score: bestScore + (idx === 0 ? 5 : 0),
+          };
+        } catch {
+          return null;
         }
-        return {
-          id: best.id,
-          provider: detectSubjectProvider(best.id, prov),
-          subject: best,
-          score: bestScore + (idx === 0 ? 5 : 0),
-        };
       }),
     );
 
@@ -605,55 +615,38 @@ app.get('/api/play/:subjectId', async (req, res) => {
   const resourceId = req.query.resourceId ? String(req.query.resourceId) : undefined;
   const region = String(req.query.region || 'IN').toUpperCase();
   const titleHint = req.query.title ? String(req.query.title) : '';
+  const noFallback = req.query.noFallback === '1';
 
   try {
-    let targetId = subjectId;
-    let targetProvider = detectSubjectProvider(subjectId, activeProvider);
-    let fallbackCandidates: Array<{ id: string; provider: ResolvableProviderId; subject: MovieSubject; score: number }> = [];
-
-    if (targetProvider === 'tmdb' && titleHint) {
-      fallbackCandidates = await findPlayableCandidatesAcrossProviders(titleHint, activeProvider, region);
-      if (fallbackCandidates[0]) {
-        targetId = fallbackCandidates[0].id;
-        targetProvider = fallbackCandidates[0].provider;
-      }
-    }
-
-    let playResult = await fetchProviderPlay(targetProvider, targetId, season, episode, resourceId, region);
-    let reachableStreams = await filterReachableStreams(playResult.streamList);
-
-    // If selected provider/entry returned 0 reachable streams (or upstream CDN returned 426 on cloud IPs),
-    // automatically fall back to other providers matching this title.
-    const lookupTitle = playResult.resolvedTitle || titleHint;
-    if (reachableStreams.length === 0 && lookupTitle) {
-      if (fallbackCandidates.length === 0) {
-        fallbackCandidates = await findPlayableCandidatesAcrossProviders(
-          lookupTitle,
-          activeProvider,
-          region,
-          targetProvider === 'tmdb' ? [] : [targetProvider],
-        );
-      }
-
-      for (const cand of fallbackCandidates.slice(0, 4)) {
-        if (cand.id === targetId && cand.provider === targetProvider) continue;
-        const altPlay = await fetchProviderPlay(cand.provider, cand.id, season, episode, undefined, region);
-        const reachableAlt = await filterReachableStreams(altPlay.streamList);
-        if (reachableAlt.length > 0) {
-          playResult = {
-            ...altPlay,
-            streamList: reachableAlt,
-            subTitleList: altPlay.subTitleList.length > 0 ? altPlay.subTitleList : playResult.subTitleList,
-          };
-          reachableStreams = reachableAlt;
-          break;
-        }
-      }
-    }
-
-    if (reachableStreams.length > 0) {
-      playResult = { ...playResult, streamList: reachableStreams };
-    }
+    const targetProvider = detectSubjectProvider(subjectId, activeProvider);
+    const playResult = await resolvePlayWithProviderFallback({
+      primaryProvider: activeProvider,
+      targetProvider,
+      subjectId,
+      season,
+      episode,
+      resourceId,
+      region,
+      titleHint: noFallback ? '' : titleHint,
+      fetchProviderPlay: async (prov, id, se, ep, rId, reg) =>
+        fetchProviderPlay(
+          (prov as ResolvableProviderId) || 'moviebox',
+          id,
+          se,
+          ep,
+          rId,
+          reg ?? region,
+        ),
+      findCandidates: async (title, preferred, reg, exclude) =>
+        noFallback
+          ? []
+          : findPlayableCandidatesAcrossProviders(
+              title,
+              preferred,
+              reg,
+              exclude as ResolvableProviderId[],
+            ),
+    });
 
     res.json(playResult);
   } catch (err) {
@@ -758,13 +751,13 @@ app.get('*', (req, res, next) => {
   if (req.path.startsWith('/api/')) return next();
   res.setHeader('Cache-Control', 'no-store');
   res.sendFile(path.join(clientDist, 'index.html'), (err) => {
-    if (err) res.status(404).send('Run `npm run build` first or use `npm run dev`.');
+    if (err) res.status(404).send('Frontend build not found.');
   });
 });
 
 if (!process.env.VERCEL) {
   app.listen(PORT, () => {
-    console.log(`[DLIX API] Streaming proxy & provider server running at http://127.0.0.1:${PORT}`);
+    console.log(`[DLIX API] Cloud streaming proxy & provider server listening on port ${PORT}`);
   });
 }
 

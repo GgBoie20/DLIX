@@ -10,6 +10,7 @@ import type {
 import { TtlLruCache, dedupeInFlight } from '../utils/cache.js';
 import { fetchJson } from '../utils/http.js';
 import { buildStreamProxyUrl } from '../utils/proxy.js';
+import { annotateProviderPlayInfo } from '../utils/playbackResolver.js';
 
 const ANIFAM_BASE = 'https://anifam.net';
 const anifamCache = new TtlLruCache<unknown>(300);
@@ -335,12 +336,13 @@ export async function getAniFamPlayInfo(
     }
   }
 
-  return {
+  return annotateProviderPlayInfo('anifam', {
     streamList,
     subTitleList,
     skipIntroStartSec,
     skipIntroEndSec,
     skipOutroStartSec,
     skipOutroEndSec,
-  };
+    provider: 'anifam',
+  });
 }

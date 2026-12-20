@@ -31,8 +31,16 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { SeasonInfo, StreamItem, SubtitleItem } from '@shared/types';
+import type {
+  PlaybackProviderId,
+  ProviderId,
+  SeasonInfo,
+  StreamItem,
+  StructuredPlaybackError,
+  SubtitleItem,
+} from '@shared/types';
 import { findActiveSubtitleText, parseVttCues, type SubtitleCue } from '../lib/vtt';
+import { shouldBlockPlayerFallback } from '../lib/playbackErrors';
 import {
   detectCodecCapabilities,
   detectStreamVideoCodec,
@@ -77,6 +85,9 @@ export interface DlixVideoPlayerProps {
   currentEpisode?: number;
   providerDubs?: ProviderDubOption[];
   activeResourceId?: string;
+  activeProvider?: PlaybackProviderId;
+  unavailableReason?: StructuredPlaybackError;
+  onSwitchProvider?: (provider: ProviderId) => void;
   onSelectEpisode?: (episode: number, episodeTitle: string) => void;
   onSelectProviderDub?: (resourceId: string) => void;
   onToggleSkipIntro?: (enabled: boolean) => void;
@@ -129,6 +140,9 @@ export const DlixVideoPlayer: React.FC<DlixVideoPlayerProps> = ({
   currentEpisode = 1,
   providerDubs = [],
   activeResourceId,
+  activeProvider,
+  unavailableReason,
+  onSwitchProvider,
   onSelectEpisode,
   onSelectProviderDub,
   onToggleSkipIntro,
@@ -168,7 +182,9 @@ export const DlixVideoPlayer: React.FC<DlixVideoPlayerProps> = ({
   const [playbackRate, setPlaybackRate] = useState(1);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showControls, setShowControls] = useState(true);
-  const [playerError, setPlayerError] = useState<string | null>(null);
+  const [playerError, setPlayerError] = useState<StructuredPlaybackError | null>(
+    () => unavailableReason ?? null,
+  );
   const [reloadNonce, setReloadNonce] = useState(0);
 
   const [selectedStreamIdx, setSelectedStreamIdx] = useState(() =>
@@ -282,8 +298,22 @@ export const DlixVideoPlayer: React.FC<DlixVideoPlayerProps> = ({
 
   // Initialize playback engine ONLY when activeStream.url or reloadNonce changes
   useEffect(() => {
+    if (!activeStream) {
+      setIsBuffering(false);
+      setPlayerError(
+        unavailableReason ?? {
+          category: 'provider_access_restricted',
+          title: 'Playback Unavailable',
+          message: 'No playable stream sources were returned for this provider.',
+          provider: activeProvider,
+          retryable: false,
+          suggestSwitchProvider: true,
+        },
+      );
+      return;
+    }
     const video = videoRef.current;
-    if (!video || !activeStream) return;
+    if (!video) return;
 
     let cancelled = false;
     setIsBuffering(true);
@@ -334,11 +364,23 @@ export const DlixVideoPlayer: React.FC<DlixVideoPlayerProps> = ({
           onBufferingChange: (buffering) => {
             if (!cancelled) setIsBuffering(buffering);
           },
-          onFatalError: (msg) => {
+          onFatalError: (msg, details) => {
             if (cancelled) return;
+            const structured: StructuredPlaybackError = details ?? {
+              category: 'unknown',
+              title: 'Playback Error',
+              message: msg,
+              provider: activeStream.provider ?? activeProvider,
+              retryable: true,
+              suggestSwitchProvider: true,
+            };
             const currIdx = selectedStreamIdxRef.current;
             const list = streamsRef.current;
-            if (qualityModeRef.current === 'auto' && currIdx + 1 < list.length) {
+            if (
+              qualityModeRef.current === 'auto' &&
+              !shouldBlockPlayerFallback(structured.category) &&
+              currIdx + 1 < list.length
+            ) {
               const nextIdx = list.findIndex(
                 (s, i) => i > currIdx && isStreamSupported(s, caps).supported,
               );
@@ -347,7 +389,7 @@ export const DlixVideoPlayer: React.FC<DlixVideoPlayerProps> = ({
                 return;
               }
             }
-            setPlayerError(msg);
+            setPlayerError(structured);
             setIsBuffering(false);
           },
         },
@@ -788,41 +830,81 @@ export const DlixVideoPlayer: React.FC<DlixVideoPlayerProps> = ({
       {/* Error Recovery Card */}
       {playerError && (
         <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/85 p-6 backdrop-blur-lg">
-          <div className="w-full max-w-md space-y-4 rounded-2xl border border-white/15 bg-zinc-900/95 p-6 text-center shadow-2xl">
-            <h3 className="font-display text-lg font-bold text-white">Playback Error</h3>
-            <p className="text-sm text-zinc-300">{playerError}</p>
+          <div className="w-full max-w-lg space-y-4 rounded-2xl border border-white/15 bg-zinc-900/95 p-6 text-center shadow-2xl">
+            <div className="space-y-1">
+              <h3 className="font-display text-lg font-bold text-white">{playerError.title}</h3>
+              {playerError.httpStatus && (
+                <span className="inline-block rounded-full bg-rose-500/20 px-2.5 py-0.5 text-[11px] font-semibold text-rose-200">
+                  HTTP {playerError.httpStatus}
+                </span>
+              )}
+            </div>
+            <p className="text-sm leading-relaxed text-zinc-300">{playerError.message}</p>
+
+            {playerError.suggestSwitchProvider && onSwitchProvider && (
+              <div className="space-y-2 rounded-xl border border-white/10 bg-white/[0.04] p-3">
+                <p className="text-xs font-medium text-zinc-400">Try another streaming source:</p>
+                <div className="flex flex-wrap justify-center gap-2">
+                  {(
+                    [
+                      { id: 'castle', label: 'Switch to Castle' },
+                      { id: 'pikashow', label: 'Switch to PikaShow' },
+                      { id: 'anifam', label: 'Switch to AniFam' },
+                    ] as const
+                  )
+                    .filter((opt) => opt.id !== (playerError.provider ?? activeProvider))
+                    .map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          flushProgress(true);
+                          onSwitchProvider(opt.id);
+                        }}
+                        className="rounded-full border border-white/15 bg-white/10 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-white/20"
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                </div>
+              </div>
+            )}
+
             <div className="flex flex-wrap justify-center gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setPlayerError(null);
-                  setReloadNonce((n) => n + 1);
-                }}
-                className="flex items-center gap-1.5 rounded-full bg-white/15 px-4 py-2 text-xs font-semibold text-white hover:bg-white/25"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                Retry
-              </button>
-              {streams.map((st, idx) => {
-                const compat = isStreamSupported(st, caps);
-                return (
-                  <button
-                    key={`${st.quality}-${idx}`}
-                    type="button"
-                    onClick={() => {
-                      setQualityMode('manual');
-                      setSelectedStreamIdx(idx);
-                      setReloadNonce((n) => n + 1);
-                      setPlayerError(null);
-                    }}
-                    className={`rounded-full bg-white/10 px-4 py-2 text-xs font-semibold hover:bg-white/20 ${
-                      compat.supported ? 'text-white' : 'text-zinc-400 opacity-75'
-                    }`}
-                  >
-                    Try {st.quality}
-                  </button>
-                );
-              })}
+              {playerError.retryable && streams.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPlayerError(null);
+                    setReloadNonce((n) => n + 1);
+                  }}
+                  className="flex items-center gap-1.5 rounded-full bg-white/15 px-4 py-2 text-xs font-semibold text-white hover:bg-white/25"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Retry
+                </button>
+              )}
+              {!shouldBlockPlayerFallback(playerError.category) &&
+                streams.map((st, idx) => {
+                  const compat = isStreamSupported(st, caps);
+                  return (
+                    <button
+                      key={`${st.quality}-${idx}`}
+                      type="button"
+                      onClick={() => {
+                        setQualityMode('manual');
+                        setSelectedStreamIdx(idx);
+                        setReloadNonce((n) => n + 1);
+                        setPlayerError(null);
+                      }}
+                      className={`rounded-full bg-white/10 px-4 py-2 text-xs font-semibold hover:bg-white/20 ${
+                        compat.supported ? 'text-white' : 'text-zinc-400 opacity-75'
+                      }`}
+                    >
+                      Try {st.quality}
+                    </button>
+                  );
+                })}
               <button
                 type="button"
                 onClick={() => {

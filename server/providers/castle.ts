@@ -14,6 +14,7 @@ import { TtlLruCache, dedupeInFlight } from '../utils/cache.js';
 import { dohFetchJson, dohFetchText } from '../utils/doh.js';
 import { cleanString, fetchJson, fetchText, fetchWithTimeout } from '../utils/http.js';
 import { buildStreamProxyUrl, registerVirtualM3u8Resolver } from '../utils/proxy.js';
+import { annotateProviderPlayInfo } from '../utils/playbackResolver.js';
 import { deduplicateSubtitles } from '../utils/subtitles.js';
 
 const BASE_URLS = [
@@ -763,9 +764,10 @@ export async function getCastlePlayInfo(
     })
     .filter((x): x is SubtitleItem => x !== null);
 
-  return {
+  return annotateProviderPlayInfo('castle', {
     streamList,
     subTitleList: deduplicateSubtitles(subTitleList),
     resolvedTitle: cleanString(dataObj.title ?? dataObj.name) || undefined,
-  };
+    provider: 'castle',
+  });
 }

@@ -13,6 +13,7 @@ import { TtlLruCache, dedupeInFlight } from '../utils/cache.js';
 import { dohFetchJson, dohFetchText } from '../utils/doh.js';
 import { cleanString, fetchText } from '../utils/http.js';
 import { buildStreamProxyUrl, registerVirtualM3u8Resolver } from '../utils/proxy.js';
+import { annotateProviderPlayInfo } from '../utils/playbackResolver.js';
 
 const BASE_URL = 'https://manoda.co';
 const API_KEY = 'picashow-api-secret-key';
@@ -914,9 +915,10 @@ export async function getPikaShowPlayInfo(
       return parseQ(b.quality) - parseQ(a.quality);
     });
 
-  return {
+  return annotateProviderPlayInfo('pikashow', {
     streamList,
     subTitleList: [],
     resolvedTitle: cleanString(raw.t ?? raw.nm ?? raw.title) || undefined,
-  };
+    provider: 'pikashow',
+  });
 }

@@ -82,11 +82,11 @@ export const DetailModal: React.FC = () => {
           window.location.hostname.endsWith('github.io');
         if (isStaticPagesWithoutApi) {
           setDetailError(
-            'Backend API URL is not configured for GitHub Pages. Set it under Settings -> Backend Server & Stream Relay (or VITE_API_BASE in GitHub Actions), or run locally with "npm start".',
+            'Cloud streaming backend URL is not configured for GitHub Pages. Ensure VITE_API_BASE points to your deployed Render server.',
           );
         } else if (/failed to fetch|networkerror|load failed|timed out|abort/i.test(rawMsg)) {
           setDetailError(
-            `${rawMsg}. Check that the DLIX backend server is running (Render free tier can take ~30-50s to wake up) and tap Retry.`,
+            `${rawMsg}. Check that the cloud DLIX backend server is awake on Render (free tier can take ~30-50s) and tap Retry.`,
           );
         } else {
           setDetailError(rawMsg);

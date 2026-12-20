@@ -18,8 +18,7 @@ import { TtlLruCache } from './clientCache';
 
 const clientCache = new TtlLruCache<unknown>(250);
 const DEFAULT_API_BASE = ((import.meta.env?.VITE_API_BASE as string | undefined) ?? '').replace(/\/+$/, '');
-const LS_API_BASE_KEY = 'dlix_api_base_override';
-const LS_STREAM_RELAY_KEY = 'dlix_stream_relay_base';
+const CLOUD_RENDER_FALLBACK = 'https://dlix.onrender.com';
 
 function normalizeUrlBase(raw?: string | null): string {
   const trimmed = (raw ?? '').trim().replace(/\/+$/, '');
@@ -36,60 +35,16 @@ function normalizeUrlBase(raw?: string | null): string {
 }
 
 export function getDefaultApiBase(): string {
-  return DEFAULT_API_BASE;
+  return normalizeUrlBase(DEFAULT_API_BASE);
 }
 
 export function getApiBase(): string {
-  if (typeof window === 'undefined') return DEFAULT_API_BASE;
-  try {
-    const stored = normalizeUrlBase(localStorage.getItem(LS_API_BASE_KEY));
-    return stored || DEFAULT_API_BASE;
-  } catch {
-    return DEFAULT_API_BASE;
+  const configured = getDefaultApiBase();
+  if (configured) return configured;
+  if (typeof window !== 'undefined' && window.location.hostname.endsWith('github.io')) {
+    return CLOUD_RENDER_FALLBACK;
   }
-}
-
-export function setApiBaseOverride(rawUrl: string): string {
-  const normalized = normalizeUrlBase(rawUrl);
-  if (typeof window !== 'undefined') {
-    try {
-      if (!normalized || normalized === DEFAULT_API_BASE) {
-        localStorage.removeItem(LS_API_BASE_KEY);
-      } else {
-        localStorage.setItem(LS_API_BASE_KEY, normalized);
-      }
-    } catch {
-      // ignore storage errors
-    }
-  }
-  clientCache.clear();
-  return normalized || DEFAULT_API_BASE;
-}
-
-export function getStreamRelayBase(): string {
-  if (typeof window === 'undefined') return '';
-  try {
-    return normalizeUrlBase(localStorage.getItem(LS_STREAM_RELAY_KEY));
-  } catch {
-    return '';
-  }
-}
-
-export function setStreamRelayBase(rawUrl: string): string {
-  const normalized = normalizeUrlBase(rawUrl);
-  if (typeof window !== 'undefined') {
-    try {
-      if (!normalized) {
-        localStorage.removeItem(LS_STREAM_RELAY_KEY);
-      } else {
-        localStorage.setItem(LS_STREAM_RELAY_KEY, normalized);
-      }
-    } catch {
-      // ignore storage errors
-    }
-  }
-  clientCache.clear();
-  return normalized;
+  return '';
 }
 
 export async function testBackendHealth(baseOverride?: string): Promise<{
@@ -125,59 +80,16 @@ export async function testBackendHealth(baseOverride?: string): Promise<{
   }
 }
 
-export async function testStreamRelayHealth(relayUrl: string): Promise<{
-  ok: boolean;
-  status: number;
-  latencyMs: number;
-  error?: string;
-}> {
-  const base = normalizeUrlBase(relayUrl);
-  if (!base) {
-    return { ok: false, status: 0, latencyMs: 0, error: 'Enter a valid https:// Worker URL' };
-  }
-  const t0 = performance.now();
-  try {
-    const res = await fetch(`${base}/`, { signal: AbortSignal.timeout(8000) });
-    const latencyMs = Math.max(1, Math.round(performance.now() - t0));
-    if (res.ok) return { ok: true, status: res.status, latencyMs };
-    return { ok: false, status: res.status, latencyMs, error: `HTTP ${res.status}` };
-  } catch (err) {
-    return {
-      ok: false,
-      status: 0,
-      latencyMs: Math.max(1, Math.round(performance.now() - t0)),
-      error: err instanceof Error ? err.message : 'Unreachable',
-    };
-  }
-}
-
-function rewriteProxyString(value: string, apiBase: string, streamRelayBase: string): string {
+function rewriteProxyString(value: string, apiBase: string): string {
   if (!value.startsWith('/api/')) return value;
-
-  if (streamRelayBase && value.startsWith('/api/proxy/stream')) {
-    try {
-      const parsed = new URL(value, 'https://local.host');
-      const targetUrl = parsed.searchParams.get('u') ?? '';
-      if (targetUrl) {
-        const targetHost = new URL(targetUrl).hostname.toLowerCase();
-        if (/(?:^|\.)hakunaymatata\.com$/i.test(targetHost)) {
-          return `${streamRelayBase}${parsed.search}`;
-        }
-      }
-    } catch {
-      // fall through to standard apiBase prefixing
-    }
-  }
-
   return apiBase ? `${apiBase}${value}` : value;
 }
 
 function prefixProxyUrls<T>(value: T): T {
   const apiBase = getApiBase();
-  const streamRelayBase = getStreamRelayBase();
-  if ((!apiBase && !streamRelayBase) || value == null) return value;
+  if (!apiBase || value == null) return value;
   if (typeof value === 'string') {
-    return rewriteProxyString(value, apiBase, streamRelayBase) as unknown as T;
+    return rewriteProxyString(value, apiBase) as unknown as T;
   }
   if (Array.isArray(value)) {
     return value.map((item) => prefixProxyUrls(item)) as unknown as T;
@@ -200,7 +112,7 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     if (!contentType.includes('application/json') && res.status === 404) {
       throw new Error(
-        'Streaming backend API is not reachable on this static host. Configure your Backend API URL in Settings, set VITE_API_BASE, or run locally with `npm start`.',
+        'Cloud streaming backend API is unreachable on this host. Verify the deployed Render service and VITE_API_BASE configuration.',
       );
     }
     const body = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
@@ -208,7 +120,7 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   }
   if (!contentType.includes('application/json')) {
     throw new Error(
-      'Streaming backend API returned non-JSON output. Check your Backend API URL in Settings or ensure the Node server is running.',
+      'Streaming backend returned non-JSON output. The cloud Render service may be starting up — retry shortly.',
     );
   }
   const data = (await res.json()) as T;

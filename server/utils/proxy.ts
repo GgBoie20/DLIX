@@ -2,114 +2,193 @@ import type { Request, Response } from 'express';
 import { Readable } from 'node:stream';
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import zlib from 'node:zlib';
-import type { StreamItem } from '../../shared/types.js';
-import { TtlLruCache } from './cache.js';
+import type {
+  PlaybackErrorCategory,
+  PlaybackProviderId,
+  StructuredPlaybackError,
+} from '../../shared/types.js';
 import { dohOpenStream, shouldPreferDoH } from './doh.js';
 import { convertSubtitleToVtt } from './subtitles.js';
 import { fetchWithTimeout } from './http.js';
 
-const STREAM_RELAY_BASE = (process.env.STREAM_RELAY_BASE || '').trim().replace(/\/+$/, '');
-const STREAM_RELAY_SECRET = (process.env.STREAM_RELAY_SECRET || '').trim();
-const hostReachabilityCache = new TtlLruCache<'ok' | 'blocked'>(300);
+export const EXPOSED_PROXY_HEADERS =
+  'Content-Length, Content-Range, Accept-Ranges, Content-Type, X-DLIX-Upstream-Status';
 
-function shouldUseRelayForHost(hostname: string): boolean {
-  if (!STREAM_RELAY_BASE || !hostname) return false;
-  return /(?:^|\.)hakunaymatata\.com$/i.test(hostname);
+/** HTTP 200, 206 Partial Content, and 304 Not Modified are valid media responses. */
+export function isValidMediaHttpStatus(status: number): boolean {
+  return status === 200 || status === 206 || status === 304;
 }
 
-async function openViaStreamRelay(
-  targetUrl: string,
-  reqHeaders: Record<string, string>,
-  method: string,
-  signal: AbortSignal,
-): Promise<globalThis.Response> {
-  const relayUrl = new URL(STREAM_RELAY_BASE);
-  relayUrl.searchParams.set('u', targetUrl);
-  relayUrl.searchParams.set('h', Buffer.from(JSON.stringify(reqHeaders), 'utf8').toString('base64url'));
-  const headers: Record<string, string> = {};
-  if (typeof reqHeaders.Range === 'string') headers.Range = reqHeaders.Range;
-  if (STREAM_RELAY_SECRET) headers['X-Relay-Secret'] = STREAM_RELAY_SECRET;
-  return fetch(relayUrl.toString(), {
-    method,
-    headers,
-    signal,
-    redirect: 'follow',
-  });
-}
+/**
+ * Extracts signed URL expiry timestamp (in epoch milliseconds) from query params
+ * (`t`, `expires`, `Expires`, `exp`) or signed cookie headers (`Edge-Cache-Cookie`, `__hdnea__`).
+ */
+export function parseSignedUrlExpiry(
+  rawUrl: string,
+  headers?: Record<string, string>,
+): number | undefined {
+  const candidatesMs: number[] = [];
 
-export async function filterReachableStreams(streams: StreamItem[]): Promise<StreamItem[]> {
-  if (streams.length === 0) return streams;
+  const pushEpoch = (rawNum: number) => {
+    if (!Number.isFinite(rawNum) || rawNum <= 1_000_000_000) return;
+    candidatesMs.push(rawNum >= 1_000_000_000_000 ? rawNum : rawNum * 1000);
+  };
 
-  const hostStatus = new Map<string, 'ok' | 'blocked'>();
-  const hostsToProbe = new Map<string, StreamItem>();
-
-  for (const st of streams) {
-    let host = '';
-    try {
-      host = new URL(st.rawUrl || st.url).hostname.toLowerCase();
-    } catch {
-      continue;
+  try {
+    const parsed = new URL(rawUrl);
+    for (const key of ['t', 'expires', 'Expires', 'exp']) {
+      const val = parsed.searchParams.get(key);
+      if (val && /^\d{9,14}$/.test(val.trim())) {
+        pushEpoch(Number(val.trim()));
+      }
     }
-    if (!host) continue;
-    const cached = hostReachabilityCache.get(host);
-    if (cached) {
-      hostStatus.set(host, cached);
-    } else if (!hostsToProbe.has(host)) {
-      hostsToProbe.set(host, st);
+    const hdnea = parsed.searchParams.get('__hdnea__');
+    if (hdnea) {
+      const m = hdnea.match(/(?:^|~)exp=(\d{9,14})/);
+      if (m) pushEpoch(Number(m[1]));
+    }
+  } catch {
+    // ignore malformed URL
+  }
+
+  if (headers) {
+    for (const [k, v] of Object.entries(headers)) {
+      if (!v) continue;
+      if (/^(edge-cache-cookie|cookie|x-mb-token)$/i.test(k)) {
+        const expMatch = v.match(/(?:^|[;~&\s])(?:exp|Expires|expires)=(\d{9,14})/);
+        if (expMatch) pushEpoch(Number(expMatch[1]));
+      }
     }
   }
 
-  if (hostsToProbe.size > 0) {
-    await Promise.all(
-      Array.from(hostsToProbe.entries()).map(async ([host, sample]) => {
-        const probeTarget = sample.rawUrl || sample.url;
-        if (!probeTarget.startsWith('http')) {
-          hostStatus.set(host, 'ok');
-          return;
-        }
-        try {
-          const ac = new AbortController();
-          const timer = setTimeout(() => ac.abort(), 3500);
-          const probeHeaders: Record<string, string> = {
-            'User-Agent':
-              sample.headers?.['User-Agent'] ??
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-            ...(sample.headers ?? {}),
-            Range: 'bytes=0-0',
-          };
-          try {
-            const res = shouldUseRelayForHost(host)
-              ? await openViaStreamRelay(probeTarget, probeHeaders, 'GET', ac.signal)
-              : await fetch(probeTarget, {
-                  method: 'GET',
-                  headers: probeHeaders,
-                  signal: ac.signal,
-                  redirect: 'follow',
-                });
-            await res.body?.cancel().catch(() => {});
-            const state: 'ok' | 'blocked' =
-              res.status === 426 || res.status === 427 || res.status === 403 ? 'blocked' : 'ok';
-            hostReachabilityCache.set(host, state, state === 'blocked' ? 10 * 60 * 1000 : 15 * 60 * 1000);
-            hostStatus.set(host, state);
-          } finally {
-            clearTimeout(timer);
-          }
-        } catch {
-          // Do not cache transient network timeouts as permanently blocked
-          hostStatus.set(host, 'ok');
-        }
-      }),
-    );
+  if (candidatesMs.length === 0) return undefined;
+  return Math.min(...candidatesMs);
+}
+
+export function isSignedUrlExpired(
+  expiresAt?: number,
+  nowMs: number = Date.now(),
+  skewMs: number = 5000,
+): boolean {
+  return typeof expiresAt === 'number' && expiresAt > 0 && nowMs + skewMs >= expiresAt;
+}
+
+export function mapHttpStatusToPlaybackError(
+  status: number,
+  ctx: {
+    provider?: PlaybackProviderId;
+    expired?: boolean;
+    detail?: string;
+  } = {},
+): StructuredPlaybackError {
+  const providerName =
+    ctx.provider === 'moviebox'
+      ? 'MovieBox'
+      : ctx.provider === 'castle'
+        ? 'Castle'
+        : ctx.provider === 'pikashow'
+          ? 'PikaShow'
+          : ctx.provider === 'anifam'
+            ? 'AniFam'
+            : ctx.provider === 'mxplayer'
+              ? 'MX Player'
+              : ctx.provider === 'livetv'
+                ? 'Live TV'
+                : 'Provider';
+
+  if (status === 426 || status === 427) {
+    const codeDesc =
+      status === 427
+        ? 'HTTP 427 (non-standard upstream edge rejection)'
+        : 'HTTP 426 (upstream network restriction)';
+    return {
+      category: 'provider_access_restricted',
+      title: `${providerName} Stream Restricted in Cloud`,
+      message: `${providerName}'s media CDN rejected this cloud server request with ${codeDesc}. Title metadata remains available — switch to Castle, PikaShow, or another working source.`,
+      httpStatus: status,
+      provider: ctx.provider,
+      retryable: false,
+      suggestSwitchProvider: true,
+      technicalDetail: ctx.detail,
+    };
   }
 
-  return streams.filter((st) => {
-    try {
-      const host = new URL(st.rawUrl || st.url).hostname.toLowerCase();
-      return hostStatus.get(host) !== 'blocked';
-    } catch {
-      return true;
-    }
-  });
+  if (status === 403 && ctx.expired) {
+    return {
+      category: 'expired_signed_url',
+      title: 'Signed Stream Link Expired',
+      message: `This ${providerName} signed media link has expired (HTTP 403). Reload stream sources to obtain a fresh link.`,
+      httpStatus: 403,
+      provider: ctx.provider,
+      retryable: true,
+      suggestSwitchProvider: true,
+      technicalDetail: ctx.detail,
+    };
+  }
+
+  if (status === 401 || status === 403) {
+    return {
+      category: 'auth_failed',
+      title: `${providerName} Authorization Rejected`,
+      message: `${providerName}'s CDN refused this playback request (HTTP ${status}). Try another source or provider.`,
+      httpStatus: status,
+      provider: ctx.provider,
+      retryable: false,
+      suggestSwitchProvider: true,
+      technicalDetail: ctx.detail,
+    };
+  }
+
+  if (status === 429) {
+    return {
+      category: 'rate_limited',
+      title: `${providerName} Rate Limited`,
+      message: `${providerName}'s CDN rate-limited this request (HTTP 429). Wait briefly or switch to another provider.`,
+      httpStatus: 429,
+      provider: ctx.provider,
+      retryable: true,
+      suggestSwitchProvider: true,
+      technicalDetail: ctx.detail,
+    };
+  }
+
+  if (status === 404 || status === 410) {
+    return {
+      category: 'invalid_manifest',
+      title: 'Stream Resource Unavailable',
+      message: `The requested ${providerName} media manifest or segment returned HTTP ${status}.`,
+      httpStatus: status,
+      provider: ctx.provider,
+      retryable: false,
+      suggestSwitchProvider: true,
+      technicalDetail: ctx.detail,
+    };
+  }
+
+  if (status >= 500) {
+    return {
+      category: 'backend_unavailable',
+      title: 'Upstream Media Server Error',
+      message: `${providerName}'s media server returned HTTP ${status}. Try again shortly or switch source.`,
+      httpStatus: status,
+      provider: ctx.provider,
+      retryable: true,
+      suggestSwitchProvider: true,
+      technicalDetail: ctx.detail,
+    };
+  }
+
+  const category: PlaybackErrorCategory = 'unknown';
+  return {
+    category,
+    title: 'Playback Error',
+    message: `${providerName} playback failed (HTTP ${status}). Try switching source.`,
+    httpStatus: status,
+    provider: ctx.provider,
+    retryable: true,
+    suggestSwitchProvider: true,
+    technicalDetail: ctx.detail,
+  };
 }
 
 export interface ProxyMeta {
@@ -135,6 +214,10 @@ function resolveVirtualM3u8(url: string): string | null {
     if (found) return found;
   }
   return null;
+}
+
+export function hasVirtualM3u8(url: string): boolean {
+  return resolveVirtualM3u8(url) !== null;
 }
 
 export function encodeMeta(meta: ProxyMeta): string {
@@ -273,14 +356,48 @@ export function rewriteM3u8Content(
   return out.join('\n');
 }
 
-function rewriteMpdContent(mpdText: string, finalUrl: string, meta: ProxyMeta): string {
-  const baseDir = finalUrl.substring(0, finalUrl.lastIndexOf('/') + 1);
-  const proxyDashBase = `/api/proxy/dash/${encodeMeta({ ...meta, base: baseDir })}/`;
+export function normalizeDashBaseUrl(resolved: string): string {
+  try {
+    const parsed = new URL(resolved);
+    if (!parsed.pathname.endsWith('/')) {
+      parsed.pathname = `${parsed.pathname}/`;
+    }
+    return parsed.toString();
+  } catch {
+    return resolved.endsWith('/') ? resolved : `${resolved}/`;
+  }
+}
 
-  // Rewrite explicit <BaseURL> tags
+function decodeXmlEntities(text: string): string {
+  return text
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>');
+}
+
+function escapeXmlUrlAttr(url: string): string {
+  return url.replace(/&/g, '&amp;');
+}
+
+export function rewriteMpdContent(mpdText: string, finalUrl: string, meta: ProxyMeta): string {
+  const baseDirUrl = (() => {
+    try {
+      const parsed = new URL(finalUrl);
+      const slashIdx = parsed.pathname.lastIndexOf('/');
+      parsed.pathname = parsed.pathname.slice(0, slashIdx + 1);
+      return parsed.toString();
+    } catch {
+      return finalUrl.substring(0, finalUrl.lastIndexOf('/') + 1);
+    }
+  })();
+  const proxyDashBase = `/api/proxy/dash/${encodeMeta({ ...meta, base: baseDirUrl })}/`;
+
+  // Rewrite explicit <BaseURL> tags without corrupting XML-escaped or signed query strings
   let updated = mpdText.replace(/<BaseURL>([^<]+)<\/BaseURL>/gi, (_m, inner: string) => {
-    const resolved = resolveRelativeUrl(inner.trim(), finalUrl);
-    const normalizedBase = resolved.endsWith('/') ? resolved : `${resolved}/`;
+    const cleanInner = decodeXmlEntities(inner.trim());
+    const resolved = appendHdneaToken(resolveRelativeUrl(cleanInner, finalUrl), meta.hdnea);
+    const normalizedBase = normalizeDashBaseUrl(resolved);
     return `<BaseURL>/api/proxy/dash/${encodeMeta({ ...meta, base: normalizedBase })}/</BaseURL>`;
   });
 
@@ -293,7 +410,8 @@ function rewriteMpdContent(mpdText: string, finalUrl: string, meta: ProxyMeta): 
   updated = updated.replace(
     /(initialization|media)="(https?:\/\/[^"]+)"/gi,
     (_m, attr: string, absUrl: string) => {
-      return `${attr}="${buildStreamProxyUrl(appendHdneaToken(absUrl, meta.hdnea), meta)}"`;
+      const cleanUrl = decodeXmlEntities(absUrl);
+      return `${attr}="${escapeXmlUrlAttr(buildStreamProxyUrl(appendHdneaToken(cleanUrl, meta.hdnea), meta))}"`;
     },
   );
 
@@ -356,6 +474,8 @@ async function pipeUpstreamStream(
       res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Expose-Headers', EXPOSED_PROXY_HEADERS);
+      res.setHeader('X-DLIX-Upstream-Status', '200');
       res.send(rewritten);
       return;
     }
@@ -375,41 +495,16 @@ async function pipeUpstreamStream(
     let headerMap: Record<string, string> = {};
     let nodeBody: Readable | null = null;
 
-    if (shouldUseRelayForHost(hostname)) {
-      const relayed = await openViaStreamRelay(
-        finalTarget,
-        reqHeaders,
-        req.method === 'HEAD' ? 'HEAD' : 'GET',
-        controller.signal,
-      );
-      statusCode = relayed.status;
-      upstreamOk = relayed.ok;
-      finalUrl = finalTarget;
-      relayed.headers.forEach((v, k) => {
-        headerMap[k.toLowerCase()] = v;
-      });
-      if (relayed.body && req.method !== 'HEAD') {
-        nodeBody = Readable.fromWeb(relayed.body as unknown as NodeWebReadableStream);
-      }
-    } else if (!shouldPreferDoH(hostname)) {
+    if (!shouldPreferDoH(hostname)) {
       try {
-        let upstream = await fetch(finalTarget, {
+        const upstream = await fetch(finalTarget, {
           method: req.method === 'HEAD' ? 'HEAD' : 'GET',
           signal: controller.signal,
           headers: reqHeaders,
           redirect: 'follow',
         });
-        if ((upstream.status === 426 || upstream.status === 403) && STREAM_RELAY_BASE) {
-          await upstream.body?.cancel().catch(() => {});
-          upstream = await openViaStreamRelay(
-            finalTarget,
-            reqHeaders,
-            req.method === 'HEAD' ? 'HEAD' : 'GET',
-            controller.signal,
-          );
-        }
         statusCode = upstream.status;
-        upstreamOk = upstream.ok;
+        upstreamOk = isValidMediaHttpStatus(upstream.status);
         finalUrl = upstream.url || finalTarget;
         upstream.headers.forEach((v, k) => {
           headerMap[k.toLowerCase()] = v;
@@ -419,7 +514,7 @@ async function pipeUpstreamStream(
         }
       } catch (err) {
         if (controller.signal.aborted) throw err;
-        // Fallback to DoH if native fetch failed due to ISP DNS block/timeout
+        // Fallback to DoH if native fetch failed due to DNS/connection block
         const dohRes = await dohOpenStream(finalTarget, {
           method: req.method === 'HEAD' ? 'HEAD' : 'GET',
           headers: reqHeaders,
@@ -427,7 +522,7 @@ async function pipeUpstreamStream(
           signal: controller.signal,
         });
         statusCode = dohRes.status;
-        upstreamOk = dohRes.ok;
+        upstreamOk = isValidMediaHttpStatus(dohRes.status);
         finalUrl = dohRes.finalUrl;
         headerMap = dohRes.headers;
         nodeBody = req.method === 'HEAD' ? null : dohRes.stream;
@@ -440,7 +535,7 @@ async function pipeUpstreamStream(
         signal: controller.signal,
       });
       statusCode = dohRes.status;
-      upstreamOk = dohRes.ok;
+      upstreamOk = isValidMediaHttpStatus(dohRes.status);
       finalUrl = dohRes.finalUrl;
       headerMap = dohRes.headers;
       nodeBody = req.method === 'HEAD' ? null : dohRes.stream;
@@ -468,30 +563,41 @@ async function pipeUpstreamStream(
       const text = await readReadableAsText(nodeBody, headerMap['content-encoding']);
       if (text.trimStart().startsWith('#EXTM3U')) {
         const rewritten = rewriteM3u8Content(text, finalUrl, meta);
-        res.status(200);
+        res.status(statusCode);
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Expose-Headers', EXPOSED_PROXY_HEADERS);
+        res.setHeader('X-DLIX-Upstream-Status', String(statusCode));
         res.send(rewritten);
         return;
       }
-      res.status(statusCode).setHeader('Content-Type', contentType || 'text/plain').send(text);
+      res.status(statusCode);
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Expose-Headers', EXPOSED_PROXY_HEADERS);
+      res.setHeader('X-DLIX-Upstream-Status', String(statusCode));
+      res.setHeader('Content-Type', contentType || 'text/plain');
+      res.send(text);
       return;
     }
 
     if (isMpd && upstreamOk && req.method !== 'HEAD' && nodeBody) {
       const text = await readReadableAsText(nodeBody, headerMap['content-encoding']);
       const rewritten = rewriteMpdContent(text, finalUrl, meta);
-      res.status(200);
+      res.status(statusCode);
       res.setHeader('Content-Type', 'application/dash+xml; charset=utf-8');
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Expose-Headers', EXPOSED_PROXY_HEADERS);
+      res.setHeader('X-DLIX-Upstream-Status', String(statusCode));
       res.send(rewritten);
       return;
     }
 
     res.status(statusCode);
     res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Expose-Headers', EXPOSED_PROXY_HEADERS);
+    res.setHeader('X-DLIX-Upstream-Status', String(statusCode));
 
     const looksObfuscatedTs =
       lowerCt.includes('font/') ||
@@ -556,8 +662,23 @@ export async function handleDashPathProxy(req: Request, res: Response): Promise<
     return;
   }
   const queryIndex = req.originalUrl.indexOf('?');
-  const qs = queryIndex !== -1 ? req.originalUrl.slice(queryIndex) : '';
-  const targetUrl = resolveRelativeUrl(`${subPath}${qs}`, meta.base);
+  const segQuery = queryIndex !== -1 ? req.originalUrl.slice(queryIndex) : '';
+  // Preserve signed query params from meta.base while allowing segment-level overrides
+  let targetUrl: string;
+  try {
+    const baseParsed = new URL(meta.base);
+    const baseParams = new URLSearchParams(baseParsed.search);
+    baseParsed.search = '';
+    const resolved = new URL(subPath, baseParsed);
+    const incomingParams = new URLSearchParams(segQuery);
+    incomingParams.forEach((v, k) => resolved.searchParams.set(k, v));
+    baseParams.forEach((v, k) => {
+      if (!resolved.searchParams.has(k)) resolved.searchParams.set(k, v);
+    });
+    targetUrl = resolved.toString();
+  } catch {
+    targetUrl = resolveRelativeUrl(`${subPath}${segQuery}`, meta.base);
+  }
   await pipeUpstreamStream(targetUrl, meta, req, res);
 }
 

@@ -12,6 +12,7 @@ import type {
 import { TtlLruCache, dedupeInFlight } from '../utils/cache.js';
 import { cleanString, fetchJson, fetchText } from '../utils/http.js';
 import { buildStreamProxyUrl } from '../utils/proxy.js';
+import { annotateProviderPlayInfo } from '../utils/playbackResolver.js';
 
 const BASE_URL = 'https://api.mxplayer.in/v1/web';
 const SEO_URL = 'https://seo.mxplayer.in/v1/api/seo';
@@ -491,8 +492,9 @@ export async function getMxPlayerPlayInfo(
   }
 
   const parsedTracks = hlsUrl ? await parseMxHlsTracks(hlsUrl) : { subtitles: [], audioLabels: [] };
-  return {
+  return annotateProviderPlayInfo('mxplayer', {
     streamList,
     subTitleList: parsedTracks.subtitles,
-  };
+    provider: 'mxplayer',
+  });
 }
