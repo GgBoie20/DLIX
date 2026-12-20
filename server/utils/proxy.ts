@@ -38,7 +38,7 @@ async function openViaStreamRelay(
 }
 
 export async function filterReachableStreams(streams: StreamItem[]): Promise<StreamItem[]> {
-  if (streams.length === 0 || STREAM_RELAY_BASE) return streams;
+  if (streams.length === 0) return streams;
 
   const hostStatus = new Map<string, 'ok' | 'blocked'>();
   const hostsToProbe = new Map<string, StreamItem>();
@@ -69,22 +69,26 @@ export async function filterReachableStreams(streams: StreamItem[]): Promise<Str
         }
         try {
           const ac = new AbortController();
-          const timer = setTimeout(() => ac.abort(), 3000);
+          const timer = setTimeout(() => ac.abort(), 3500);
+          const probeHeaders: Record<string, string> = {
+            'User-Agent':
+              sample.headers?.['User-Agent'] ??
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            ...(sample.headers ?? {}),
+            Range: 'bytes=0-0',
+          };
           try {
-            const res = await fetch(probeTarget, {
-              method: 'GET',
-              headers: {
-                'User-Agent':
-                  sample.headers?.['User-Agent'] ??
-                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-                ...(sample.headers ?? {}),
-                Range: 'bytes=0-0',
-              },
-              signal: ac.signal,
-              redirect: 'follow',
-            });
+            const res = shouldUseRelayForHost(host)
+              ? await openViaStreamRelay(probeTarget, probeHeaders, 'GET', ac.signal)
+              : await fetch(probeTarget, {
+                  method: 'GET',
+                  headers: probeHeaders,
+                  signal: ac.signal,
+                  redirect: 'follow',
+                });
             await res.body?.cancel().catch(() => {});
-            const state: 'ok' | 'blocked' = res.status === 426 || res.status === 403 ? 'blocked' : 'ok';
+            const state: 'ok' | 'blocked' =
+              res.status === 426 || res.status === 427 || res.status === 403 ? 'blocked' : 'ok';
             hostReachabilityCache.set(host, state, state === 'blocked' ? 10 * 60 * 1000 : 15 * 60 * 1000);
             hostStatus.set(host, state);
           } finally {

@@ -17,12 +17,167 @@ import type {
 import { TtlLruCache } from './clientCache';
 
 const clientCache = new TtlLruCache<unknown>(250);
-const API_BASE = ((import.meta.env.VITE_API_BASE as string | undefined) ?? '').replace(/\/+$/, '');
+const DEFAULT_API_BASE = ((import.meta.env?.VITE_API_BASE as string | undefined) ?? '').replace(/\/+$/, '');
+const LS_API_BASE_KEY = 'dlix_api_base_override';
+const LS_STREAM_RELAY_KEY = 'dlix_stream_relay_base';
+
+function normalizeUrlBase(raw?: string | null): string {
+  const trimmed = (raw ?? '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.origin + (parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, ''));
+    }
+  } catch {
+    // invalid URL ignored
+  }
+  return '';
+}
+
+export function getDefaultApiBase(): string {
+  return DEFAULT_API_BASE;
+}
+
+export function getApiBase(): string {
+  if (typeof window === 'undefined') return DEFAULT_API_BASE;
+  try {
+    const stored = normalizeUrlBase(localStorage.getItem(LS_API_BASE_KEY));
+    return stored || DEFAULT_API_BASE;
+  } catch {
+    return DEFAULT_API_BASE;
+  }
+}
+
+export function setApiBaseOverride(rawUrl: string): string {
+  const normalized = normalizeUrlBase(rawUrl);
+  if (typeof window !== 'undefined') {
+    try {
+      if (!normalized || normalized === DEFAULT_API_BASE) {
+        localStorage.removeItem(LS_API_BASE_KEY);
+      } else {
+        localStorage.setItem(LS_API_BASE_KEY, normalized);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  clientCache.clear();
+  return normalized || DEFAULT_API_BASE;
+}
+
+export function getStreamRelayBase(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return normalizeUrlBase(localStorage.getItem(LS_STREAM_RELAY_KEY));
+  } catch {
+    return '';
+  }
+}
+
+export function setStreamRelayBase(rawUrl: string): string {
+  const normalized = normalizeUrlBase(rawUrl);
+  if (typeof window !== 'undefined') {
+    try {
+      if (!normalized) {
+        localStorage.removeItem(LS_STREAM_RELAY_KEY);
+      } else {
+        localStorage.setItem(LS_STREAM_RELAY_KEY, normalized);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  clientCache.clear();
+  return normalized;
+}
+
+export async function testBackendHealth(baseOverride?: string): Promise<{
+  ok: boolean;
+  status: number;
+  latencyMs: number;
+  service?: string;
+  error?: string;
+}> {
+  const base = baseOverride !== undefined ? normalizeUrlBase(baseOverride) : getApiBase();
+  const target = base ? `${base}/api/health` : '/api/health';
+  const t0 = performance.now();
+  try {
+    const res = await fetch(target, { signal: AbortSignal.timeout(10000) });
+    const latencyMs = Math.max(1, Math.round(performance.now() - t0));
+    const json = (await res.json().catch(() => null)) as { ok?: boolean; service?: string } | null;
+    if (res.ok && json?.ok) {
+      return { ok: true, status: res.status, latencyMs, service: json.service };
+    }
+    return {
+      ok: false,
+      status: res.status,
+      latencyMs,
+      error: `HTTP ${res.status}`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      latencyMs: Math.max(1, Math.round(performance.now() - t0)),
+      error: err instanceof Error ? err.message : 'Unreachable',
+    };
+  }
+}
+
+export async function testStreamRelayHealth(relayUrl: string): Promise<{
+  ok: boolean;
+  status: number;
+  latencyMs: number;
+  error?: string;
+}> {
+  const base = normalizeUrlBase(relayUrl);
+  if (!base) {
+    return { ok: false, status: 0, latencyMs: 0, error: 'Enter a valid https:// Worker URL' };
+  }
+  const t0 = performance.now();
+  try {
+    const res = await fetch(`${base}/`, { signal: AbortSignal.timeout(8000) });
+    const latencyMs = Math.max(1, Math.round(performance.now() - t0));
+    if (res.ok) return { ok: true, status: res.status, latencyMs };
+    return { ok: false, status: res.status, latencyMs, error: `HTTP ${res.status}` };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      latencyMs: Math.max(1, Math.round(performance.now() - t0)),
+      error: err instanceof Error ? err.message : 'Unreachable',
+    };
+  }
+}
+
+function rewriteProxyString(value: string, apiBase: string, streamRelayBase: string): string {
+  if (!value.startsWith('/api/')) return value;
+
+  if (streamRelayBase && value.startsWith('/api/proxy/stream')) {
+    try {
+      const parsed = new URL(value, 'https://local.host');
+      const targetUrl = parsed.searchParams.get('u') ?? '';
+      if (targetUrl) {
+        const targetHost = new URL(targetUrl).hostname.toLowerCase();
+        if (/(?:^|\.)hakunaymatata\.com$/i.test(targetHost)) {
+          return `${streamRelayBase}${parsed.search}`;
+        }
+      }
+    } catch {
+      // fall through to standard apiBase prefixing
+    }
+  }
+
+  return apiBase ? `${apiBase}${value}` : value;
+}
 
 function prefixProxyUrls<T>(value: T): T {
-  if (!API_BASE || value == null) return value;
+  const apiBase = getApiBase();
+  const streamRelayBase = getStreamRelayBase();
+  if ((!apiBase && !streamRelayBase) || value == null) return value;
   if (typeof value === 'string') {
-    return (value.startsWith('/api/') ? `${API_BASE}${value}` : value) as unknown as T;
+    return rewriteProxyString(value, apiBase, streamRelayBase) as unknown as T;
   }
   if (Array.isArray(value)) {
     return value.map((item) => prefixProxyUrls(item)) as unknown as T;
@@ -38,13 +193,14 @@ function prefixProxyUrls<T>(value: T): T {
 }
 
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
-  const targetUrl = API_BASE && url.startsWith('/api') ? `${API_BASE}${url}` : url;
+  const apiBase = getApiBase();
+  const targetUrl = apiBase && url.startsWith('/api') ? `${apiBase}${url}` : url;
   const res = await fetch(targetUrl, init);
   const contentType = res.headers.get('content-type') || '';
   if (!res.ok) {
     if (!contentType.includes('application/json') && res.status === 404) {
       throw new Error(
-        'Streaming backend API is not reachable on this static host. Deploy the Node server and set VITE_API_BASE, or run locally with `npm run dev`.',
+        'Streaming backend API is not reachable on this static host. Configure your Backend API URL in Settings, set VITE_API_BASE, or run locally with `npm start`.',
       );
     }
     const body = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
@@ -52,7 +208,7 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   }
   if (!contentType.includes('application/json')) {
     throw new Error(
-      'Streaming backend API returned non-JSON output. Ensure the Node server is running or VITE_API_BASE is configured.',
+      'Streaming backend API returned non-JSON output. Check your Backend API URL in Settings or ensure the Node server is running.',
     );
   }
   const data = (await res.json()) as T;

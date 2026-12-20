@@ -58,7 +58,8 @@ export function classifyStreamFormat(stream: Pick<StreamItem, 'url' | 'format'>)
 }
 
 function formatHttpBlockMessage(status: number): string {
-  return `Upstream video CDN blocked this cloud backend (HTTP ${status}). Try switching Streaming Source to Castle or PikaShow in the top bar, set STREAM_RELAY_BASE on Render, or run DLIX locally with "npm start".`;
+  const kind = status === 427 ? 'Cloudflare relay IP' : 'cloud backend IP';
+  return `Upstream video CDN blocked this ${kind} (HTTP ${status}). Try switching Streaming Source to Castle, PikaShow, or AniFam in the top bar, or run DLIX locally with "npm start" and point Settings -> Backend API Host to your PC.`;
 }
 
 function formatShakaError(errObj: unknown, stream: StreamItem): string {
@@ -74,7 +75,11 @@ function formatShakaError(errObj: unknown, stream: StreamItem): string {
   if (!compat.supported && compat.reason) {
     return `${compat.reason} Please select an H.264 stream instead.`;
   }
-  if (code === 1001 && Array.isArray(data) && (data[1] === 426 || data[1] === 403)) {
+  if (
+    code === 1001 &&
+    Array.isArray(data) &&
+    (data[1] === 426 || data[1] === 427 || data[1] === 403 || data[1] === 429)
+  ) {
     return formatHttpBlockMessage(Number(data[1]));
   }
   if (code === 4032 || code === 3016 || code === 3015) {
@@ -225,7 +230,7 @@ export async function initializePlaybackEngine(opts: {
           });
           await probe.body?.cancel().catch(() => {});
           if (disposed) return;
-          if (probe.status === 426 || probe.status === 403 || probe.status === 429) {
+          if (probe.status === 426 || probe.status === 427 || probe.status === 403 || probe.status === 429) {
             callbacks.onFatalError(formatHttpBlockMessage(probe.status));
             return;
           }

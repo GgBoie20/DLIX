@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import type { EpisodeInfo, MovieSubject } from '@shared/types';
 import { safeHexColor } from '@shared/image';
-import { fetchTitleDetail } from '../lib/api';
+import { fetchTitleDetail, getApiBase } from '../lib/api';
 import { useApp } from '../context/AppContext';
 import { MovieCard } from './MovieCard';
 
@@ -77,12 +77,12 @@ export const DetailModal: React.FC = () => {
         }
         const rawMsg = err instanceof Error ? err.message : 'Unable to load episodes and sources';
         const isStaticPagesWithoutApi =
-          !import.meta.env.VITE_API_BASE &&
+          !getApiBase() &&
           typeof window !== 'undefined' &&
           window.location.hostname.endsWith('github.io');
         if (isStaticPagesWithoutApi) {
           setDetailError(
-            'Backend API URL (VITE_API_BASE) is not configured for GitHub Pages. Set VITE_API_BASE in GitHub Actions Variables to your live backend server, or run DLIX locally with "npm start".',
+            'Backend API URL is not configured for GitHub Pages. Set it under Settings -> Backend Server & Stream Relay (or VITE_API_BASE in GitHub Actions), or run locally with "npm start".',
           );
         } else if (/failed to fetch|networkerror|load failed|timed out|abort/i.test(rawMsg)) {
           setDetailError(
