@@ -57,14 +57,25 @@ export function classifyStreamFormat(stream: Pick<StreamItem, 'url' | 'format'>)
   return 'hls';
 }
 
+function formatHttpBlockMessage(status: number): string {
+  return `Upstream video CDN blocked this cloud backend (HTTP ${status}). Try switching Streaming Source to Castle or PikaShow in the top bar, set STREAM_RELAY_BASE on Render, or run DLIX locally with "npm start".`;
+}
+
 function formatShakaError(errObj: unknown, stream: StreamItem): string {
-  const code =
-    (errObj as { code?: number; detail?: { code?: number } })?.code ??
-    (errObj as { detail?: { code?: number } })?.detail?.code;
+  const rec = errObj as {
+    code?: number;
+    data?: unknown[];
+    detail?: { code?: number; data?: unknown[] };
+  };
+  const code = rec?.code ?? rec?.detail?.code;
+  const data = rec?.data ?? rec?.detail?.data;
 
   const compat = isStreamSupported(stream);
   if (!compat.supported && compat.reason) {
     return `${compat.reason} Please select an H.264 stream instead.`;
+  }
+  if (code === 1001 && Array.isArray(data) && (data[1] === 426 || data[1] === 403)) {
+    return formatHttpBlockMessage(Number(data[1]));
   }
   if (code === 4032 || code === 3016 || code === 3015) {
     return `Stream codec or container is unsupported by this browser (Shaka error ${code}). Try another stream source or quality.`;
@@ -188,6 +199,8 @@ export async function initializePlaybackEngine(opts: {
       if (!disposed) callbacks.onBufferingChange(false);
     };
 
+    const diagController = new AbortController();
+
     const onError = () => {
       if (disposed) return;
       if (candidateIdx + 1 < candidates.length) {
@@ -198,15 +211,44 @@ export async function initializePlaybackEngine(opts: {
       const compat = isStreamSupported(stream, caps);
       if (!compat.supported && compat.reason) {
         callbacks.onFatalError(`${compat.reason} Please select an H.264 stream instead.`);
-      } else {
-        callbacks.onFatalError('Stream format is unsupported or unavailable in this browser. Try another quality.');
+        return;
       }
+
+      const failedUrl = candidates[candidateIdx] || stream.url;
+      void (async () => {
+        const timer = window.setTimeout(() => diagController.abort(), 2500);
+        try {
+          const probe = await fetch(failedUrl, {
+            method: 'GET',
+            headers: { Range: 'bytes=0-0' },
+            signal: diagController.signal,
+          });
+          await probe.body?.cancel().catch(() => {});
+          if (disposed) return;
+          if (probe.status === 426 || probe.status === 403 || probe.status === 429) {
+            callbacks.onFatalError(formatHttpBlockMessage(probe.status));
+            return;
+          }
+          if (probe.status >= 500) {
+            callbacks.onFatalError(`Video proxy returned HTTP ${probe.status}. Retry or switch streaming source.`);
+            return;
+          }
+        } catch {
+          // ignore diagnostic timeout/abort
+        } finally {
+          window.clearTimeout(timer);
+        }
+        if (!disposed) {
+          callbacks.onFatalError('Stream format is unsupported or unavailable in this browser. Try another quality.');
+        }
+      })();
     };
 
     video.addEventListener('loadedmetadata', onLoadedMeta);
     video.addEventListener('canplay', onCanPlay);
     video.addEventListener('error', onError);
     nativeCleanup = () => {
+      diagController.abort();
       video.removeEventListener('loadedmetadata', onLoadedMeta);
       video.removeEventListener('canplay', onCanPlay);
       video.removeEventListener('error', onError);

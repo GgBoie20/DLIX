@@ -810,7 +810,9 @@ export const DlixVideoPlayer: React.FC<DlixVideoPlayerProps> = ({
                     key={`${st.quality}-${idx}`}
                     type="button"
                     onClick={() => {
+                      setQualityMode('manual');
                       setSelectedStreamIdx(idx);
+                      setReloadNonce((n) => n + 1);
                       setPlayerError(null);
                     }}
                     className={`rounded-full bg-white/10 px-4 py-2 text-xs font-semibold hover:bg-white/20 ${

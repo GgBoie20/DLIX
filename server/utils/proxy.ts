@@ -2,9 +2,111 @@ import type { Request, Response } from 'express';
 import { Readable } from 'node:stream';
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import zlib from 'node:zlib';
+import type { StreamItem } from '../../shared/types.js';
+import { TtlLruCache } from './cache.js';
 import { dohOpenStream, shouldPreferDoH } from './doh.js';
 import { convertSubtitleToVtt } from './subtitles.js';
 import { fetchWithTimeout } from './http.js';
+
+const STREAM_RELAY_BASE = (process.env.STREAM_RELAY_BASE || '').trim().replace(/\/+$/, '');
+const STREAM_RELAY_SECRET = (process.env.STREAM_RELAY_SECRET || '').trim();
+const hostReachabilityCache = new TtlLruCache<'ok' | 'blocked'>(300);
+
+function shouldUseRelayForHost(hostname: string): boolean {
+  if (!STREAM_RELAY_BASE || !hostname) return false;
+  return /(?:^|\.)hakunaymatata\.com$/i.test(hostname);
+}
+
+async function openViaStreamRelay(
+  targetUrl: string,
+  reqHeaders: Record<string, string>,
+  method: string,
+  signal: AbortSignal,
+): Promise<globalThis.Response> {
+  const relayUrl = new URL(STREAM_RELAY_BASE);
+  relayUrl.searchParams.set('u', targetUrl);
+  relayUrl.searchParams.set('h', Buffer.from(JSON.stringify(reqHeaders), 'utf8').toString('base64url'));
+  const headers: Record<string, string> = {};
+  if (typeof reqHeaders.Range === 'string') headers.Range = reqHeaders.Range;
+  if (STREAM_RELAY_SECRET) headers['X-Relay-Secret'] = STREAM_RELAY_SECRET;
+  return fetch(relayUrl.toString(), {
+    method,
+    headers,
+    signal,
+    redirect: 'follow',
+  });
+}
+
+export async function filterReachableStreams(streams: StreamItem[]): Promise<StreamItem[]> {
+  if (streams.length === 0 || STREAM_RELAY_BASE) return streams;
+
+  const hostStatus = new Map<string, 'ok' | 'blocked'>();
+  const hostsToProbe = new Map<string, StreamItem>();
+
+  for (const st of streams) {
+    let host = '';
+    try {
+      host = new URL(st.rawUrl || st.url).hostname.toLowerCase();
+    } catch {
+      continue;
+    }
+    if (!host) continue;
+    const cached = hostReachabilityCache.get(host);
+    if (cached) {
+      hostStatus.set(host, cached);
+    } else if (!hostsToProbe.has(host)) {
+      hostsToProbe.set(host, st);
+    }
+  }
+
+  if (hostsToProbe.size > 0) {
+    await Promise.all(
+      Array.from(hostsToProbe.entries()).map(async ([host, sample]) => {
+        const probeTarget = sample.rawUrl || sample.url;
+        if (!probeTarget.startsWith('http')) {
+          hostStatus.set(host, 'ok');
+          return;
+        }
+        try {
+          const ac = new AbortController();
+          const timer = setTimeout(() => ac.abort(), 3000);
+          try {
+            const res = await fetch(probeTarget, {
+              method: 'GET',
+              headers: {
+                'User-Agent':
+                  sample.headers?.['User-Agent'] ??
+                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                ...(sample.headers ?? {}),
+                Range: 'bytes=0-0',
+              },
+              signal: ac.signal,
+              redirect: 'follow',
+            });
+            await res.body?.cancel().catch(() => {});
+            const state: 'ok' | 'blocked' = res.status === 426 || res.status === 403 ? 'blocked' : 'ok';
+            hostReachabilityCache.set(host, state, state === 'blocked' ? 10 * 60 * 1000 : 15 * 60 * 1000);
+            hostStatus.set(host, state);
+          } finally {
+            clearTimeout(timer);
+          }
+        } catch {
+          // Do not cache transient network timeouts as permanently blocked
+          hostStatus.set(host, 'ok');
+        }
+      }),
+    );
+  }
+
+  return streams.filter((st) => {
+    try {
+      const host = new URL(st.rawUrl || st.url).hostname.toLowerCase();
+      return hostStatus.get(host) !== 'blocked';
+    } catch {
+      return true;
+    }
+  });
+}
 
 export interface ProxyMeta {
   headers?: Record<string, string>;
@@ -269,14 +371,39 @@ async function pipeUpstreamStream(
     let headerMap: Record<string, string> = {};
     let nodeBody: Readable | null = null;
 
-    if (!shouldPreferDoH(hostname)) {
+    if (shouldUseRelayForHost(hostname)) {
+      const relayed = await openViaStreamRelay(
+        finalTarget,
+        reqHeaders,
+        req.method === 'HEAD' ? 'HEAD' : 'GET',
+        controller.signal,
+      );
+      statusCode = relayed.status;
+      upstreamOk = relayed.ok;
+      finalUrl = finalTarget;
+      relayed.headers.forEach((v, k) => {
+        headerMap[k.toLowerCase()] = v;
+      });
+      if (relayed.body && req.method !== 'HEAD') {
+        nodeBody = Readable.fromWeb(relayed.body as unknown as NodeWebReadableStream);
+      }
+    } else if (!shouldPreferDoH(hostname)) {
       try {
-        const upstream = await fetch(finalTarget, {
+        let upstream = await fetch(finalTarget, {
           method: req.method === 'HEAD' ? 'HEAD' : 'GET',
           signal: controller.signal,
           headers: reqHeaders,
           redirect: 'follow',
         });
+        if ((upstream.status === 426 || upstream.status === 403) && STREAM_RELAY_BASE) {
+          await upstream.body?.cancel().catch(() => {});
+          upstream = await openViaStreamRelay(
+            finalTarget,
+            reqHeaders,
+            req.method === 'HEAD' ? 'HEAD' : 'GET',
+            controller.signal,
+          );
+        }
         statusCode = upstream.status;
         upstreamOk = upstream.ok;
         finalUrl = upstream.url || finalTarget;

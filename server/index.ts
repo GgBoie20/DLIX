@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { MovieSubject, MusicSource, PlayInfo, ProviderId, UnifiedChannel } from '../shared/types.js';
 import {
+  filterReachableStreams,
   handleDashPathProxy,
   handleImageProxy,
   handleStreamProxy,
@@ -372,9 +373,13 @@ function normalizeTitleKey(raw: string): string {
 function buildTitleVariants(rawTitle: string): string[] {
   const clean = rawTitle.trim();
   if (!clean) return [];
-  const noYear = clean.replace(/\s*[\[(](?:19|20)\d{2}[\])]\s*$/g, '').trim();
-  const spacePunct = noYear.replace(/[:\-–—]+/g, ' ').replace(/\s+/g, ' ').trim();
-  return Array.from(new Set([clean, noYear, spacePunct].filter((s) => s.length >= 2)));
+  const noTagSeason = clean
+    .replace(/\s*[\[(][^\])]*(?:hindi|dub|dual|eng|sub|19\d{2}|20\d{2})[^\])]*[\])]\s*/gi, ' ')
+    .replace(/\s+(?:S\d{1,2}(?:\s*[-–]\s*S?\d{1,2})?|Season\s*\d+)\s*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const spacePunct = noTagSeason.replace(/[:\-–—]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return Array.from(new Set([clean, noTagSeason, spacePunct].filter((s) => s.length >= 2)));
 }
 
 function scoreTitleCandidate(candidateName: string, targetNorm: string): number {
@@ -615,10 +620,12 @@ app.get('/api/play/:subjectId', async (req, res) => {
     }
 
     let playResult = await fetchProviderPlay(targetProvider, targetId, season, episode, resourceId, region);
+    let reachableStreams = await filterReachableStreams(playResult.streamList);
 
-    // If selected provider/entry returned 0 playable streams, fall back to other providers matching this title
+    // If selected provider/entry returned 0 reachable streams (or upstream CDN returned 426 on cloud IPs),
+    // automatically fall back to other providers matching this title.
     const lookupTitle = playResult.resolvedTitle || titleHint;
-    if (playResult.streamList.length === 0 && lookupTitle) {
+    if (reachableStreams.length === 0 && lookupTitle) {
       if (fallbackCandidates.length === 0) {
         fallbackCandidates = await findPlayableCandidatesAcrossProviders(
           lookupTitle,
@@ -628,14 +635,24 @@ app.get('/api/play/:subjectId', async (req, res) => {
         );
       }
 
-      for (const cand of fallbackCandidates.slice(0, 3)) {
+      for (const cand of fallbackCandidates.slice(0, 4)) {
         if (cand.id === targetId && cand.provider === targetProvider) continue;
         const altPlay = await fetchProviderPlay(cand.provider, cand.id, season, episode, undefined, region);
-        if (altPlay.streamList.length > 0) {
-          playResult = altPlay;
+        const reachableAlt = await filterReachableStreams(altPlay.streamList);
+        if (reachableAlt.length > 0) {
+          playResult = {
+            ...altPlay,
+            streamList: reachableAlt,
+            subTitleList: altPlay.subTitleList.length > 0 ? altPlay.subTitleList : playResult.subTitleList,
+          };
+          reachableStreams = reachableAlt;
           break;
         }
       }
+    }
+
+    if (reachableStreams.length > 0) {
+      playResult = { ...playResult, streamList: reachableStreams };
     }
 
     res.json(playResult);
